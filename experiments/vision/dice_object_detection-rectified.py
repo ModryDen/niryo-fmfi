@@ -412,7 +412,18 @@ def main():
     parser.add_argument('--use-alignment', action='store_true', help='Apply checked learned XY/yaw compensation in preview only.')
     parser.add_argument('--pick-speed',type=int,choices=range(1,51),default=10,
                         help='Full-cycle upper approach/transfer speed; descent, rise and return capped at 20 percent.')
+    parser.add_argument('--gripper-open-percent', type=int,
+                        help='Limit Ned Gripper 1 opening before approach and at release (1 to 99 percent of configured travel).')
+    parser.add_argument('--gripper-close-torque-percent', type=int,
+                        help='Scale Ned Gripper 1 closing and holding torque limits to 1 to 99 percent of configured values.')
     args = parser.parse_args()
+    for flag, percent in (('--gripper-open-percent', args.gripper_open_percent),
+                          ('--gripper-close-torque-percent', args.gripper_close_torque_percent)):
+        if percent is not None:
+            if not args.enable_motion or args.preview_pick:
+                parser.error(f'{flag} requires full-cycle --enable-motion mode, without --preview-pick.')
+            if not 1 <= percent <= 99:
+                parser.error(f'{flag} must be between 1 and 99.')
     if args.pick_speed != 10 and (not args.enable_motion or args.preview_pick):
         parser.error('--pick-speed is available only in full-cycle --enable-motion mode, without --preview-pick.')
     if args.teach_alignment and args.use_alignment:
@@ -729,8 +740,12 @@ def main():
                                 from dice_alignment_calibration import append_sample
                                 on_record = lambda report: append_sample(pick_calibration,report)
                             options['inspection_callback'] = lambda pose: live_inspection(robot, pose, intrinsics, ROBOT_IP, on_record=on_record)
-                    if not args.preview_pick:
+                    else:
                         options['speed_percent'] = args.pick_speed
+                        if args.gripper_open_percent is not None:
+                            options.update(gripper_open_percent=args.gripper_open_percent, robot_ip=ROBOT_IP)
+                        if args.gripper_close_torque_percent is not None:
+                            options.update(gripper_close_torque_percent=args.gripper_close_torque_percent, robot_ip=ROBOT_IP)
                     completed = execute(robot, pick_calibration, selected["center"],
                                         (frame.shape[1], frame.shape[0]), revalidate, **options)
                 except PickupPreflightError as error:

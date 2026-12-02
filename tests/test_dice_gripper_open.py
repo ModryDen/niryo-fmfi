@@ -122,42 +122,129 @@ class EmptyCloseOpenTests(unittest.TestCase):
         config = [{'id': 11, 'type': 'gripper', 'specs': {
             'close_position': 220, 'open_position': 600,
             'open_hold_torque': 128, 'open_max_torque': 1023,
+            'close_hold_torque': 128, 'close_max_torque': 1023,
             'limit_open_speed': {'min': 1, 'max': 1023},
+            'limit_close_speed': {'min': 1, 'max': 1023},
         }}]
         return robot, {'value': json.dumps(config)}
 
-    def test_partial_open_commands_one_configured_position_and_no_full_open(self):
+    def test_reduced_close_scales_both_limits_and_verifies_hold_register(self):
         robot, config = self.partial_robot()
-        with patch.object(diag, 'ros_service', side_effect=[config, {'state': 16}]) as call:
-            self.assertTrue(diag.test_empty_close_open(
-                robot, lambda _: 'TEST EMPTY OPEN 90', watch_seconds=0, partial_open_90=True,
-            ))
-        self.assertEqual(call.call_count, 2)
-        self.assertEqual(call.call_args.args, ('/niryo_robot/tools/open_gripper', {
-            'id': 11, 'position': 562, 'speed': 300, 'hold_torque': 128, 'max_torque': 1023,
+        responses = [config, {'state': 17}, {'status': 1, 'value': 64}]
+        with patch.object(diag.dice_gripper, 'ros_service', side_effect=responses) as call:
+            close = diag.dice_gripper.prepare_reduced_close(robot, 50, speed=300, ip_address=diag.ROBOT_IP)
+            close(speed=300)
+        self.assertEqual(call.call_count, 3)
+        self.assertEqual(call.call_args_list[1].args, (diag.ROBOT_IP, '/niryo_robot/tools/close_gripper', {
+            'id': 11, 'position': 220, 'speed': 300, 'hold_torque': 64, 'max_torque': 512,
         }))
-        robot.close_gripper.assert_called_once()
+        self.assertEqual(call.call_args_list[2].args, (diag.ROBOT_IP, '/niryo_robot/ttl_driver/read_custom_value', {
+            'id': 11, 'reg_address': 35, 'byte_number': 2,
+        }))
+        robot.close_gripper.assert_not_called()
+        self.no_arm_or_reset(robot)
+
+    def test_reduced_close_rejects_an_unreadable_hold_limit_without_retry(self):
+        robot, config = self.partial_robot()
+        responses = [config, {'state': 17}, {'status': -119, 'value': 0}]
+        with patch.object(diag.dice_gripper, 'ros_service', side_effect=responses) as call:
+            close = diag.dice_gripper.prepare_reduced_close(robot, 50, speed=300, ip_address=diag.ROBOT_IP)
+            with self.assertRaisesRegex(ValueError, 'Cannot verify actual Gripper 1 holding torque limit'):
+                close(speed=300)
+        self.assertEqual(call.call_count, 3)
+        robot.close_gripper.assert_not_called()
+        self.no_arm_or_reset(robot)
+
+    def test_partial_open_commands_one_configured_position_and_checks_feedback(self):
+        for percent, position in ((90, 562), (75, 505)):
+            with self.subTest(percent=percent):
+                robot, config = self.partial_robot()
+                with patch.object(diag.dice_gripper, 'ros_service', side_effect=[config, {'state': 16}, {'status': 1, 'value': position}]) as call:
+                    self.assertTrue(diag.test_empty_close_open(
+                        robot, lambda _: f'TEST EMPTY OPEN {percent}', watch_seconds=0,
+                        partial_open_percent=percent,
+                    ))
+                self.assertEqual(call.call_count, 3)
+                self.assertEqual(call.call_args_list[1].args, (diag.ROBOT_IP, '/niryo_robot/tools/open_gripper', {
+                    'id': 11, 'position': position, 'speed': 300, 'hold_torque': 128, 'max_torque': 1023,
+                }))
+                self.assertEqual(call.call_args_list[2].args, (diag.ROBOT_IP, '/niryo_robot/ttl_driver/read_custom_value', {
+                    'id': 11, 'reg_address': 37, 'byte_number': 2,
+                }))
+                robot.close_gripper.assert_called_once()
+                robot.open_gripper.assert_not_called()
+                self.no_arm_or_reset(robot)
+
+    def test_partial_open_waits_for_position_without_opening_again(self):
+        robot, config = self.partial_robot()
+        responses = [config, {'state': 16}, {'status': 1, 'value': 473}, {'status': 1, 'value': 503}]
+        with patch.object(diag.dice_gripper, 'ros_service', side_effect=responses) as call:
+            self.assertTrue(diag.test_empty_close_open(
+                robot, lambda _: 'TEST EMPTY OPEN 75', watch_seconds=0, partial_open_percent=75,
+            ))
+        self.assertEqual(call.call_count, 4)
+        self.assertEqual(call.call_args_list[-1], call.call_args_list[-2])
+        robot.open_gripper.assert_not_called()
+        self.no_arm_or_reset(robot)
+
+    def test_partial_open_rejects_missing_position_without_retry(self):
+        robot, config = self.partial_robot()
+        with patch.object(diag.dice_gripper, 'ros_service',
+                          side_effect=[config, {'state': 16}, {'status': -119, 'value': 0}]) as call:
+            with self.assertRaisesRegex(ValueError, 'Cannot verify actual Gripper 1 position'):
+                diag.test_empty_close_open(
+                    robot, lambda _: 'TEST EMPTY OPEN 75', watch_seconds=0, partial_open_percent=75,
+                )
+        self.assertEqual(call.call_count, 3)
+        self.no_arm_or_reset(robot)
+
+    def test_partial_open_times_out_at_473_without_opening_again(self):
+        robot, config = self.partial_robot()
+        elapsed = 0.0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def service(ip, name, arguments):
+            if name == '/rosapi/get_param':
+                return config
+            if name == '/niryo_robot/tools/open_gripper':
+                return {'state': 16}
+            return {'status': 1, 'value': 473}
+
+        with patch.object(diag.time, 'monotonic', side_effect=lambda: elapsed), \
+             patch.object(diag.time, 'sleep', side_effect=sleep), \
+             patch.object(diag.dice_gripper, 'ros_service', side_effect=service) as call:
+            with self.assertRaisesRegex(ValueError, 'did not reach 505 counts.*Last position: 473'):
+                diag.test_empty_close_open(
+                    robot, lambda _: 'TEST EMPTY OPEN 75', watch_seconds=0, partial_open_percent=75,
+                )
+        openings = [request for request in call.call_args_list
+                    if request.args[1] == '/niryo_robot/tools/open_gripper']
+        self.assertEqual(len(openings), 1)
+        self.assertEqual(elapsed, 2.0)
         robot.open_gripper.assert_not_called()
         self.no_arm_or_reset(robot)
 
     def test_partial_open_does_not_run_on_wrong_tool_or_after_close_fault(self):
         robot, config = self.partial_robot()
         robot.get_current_tool_id.return_value = ToolID.GRIPPER_2
-        with patch.object(diag, 'ros_service') as call:
+        with patch.object(diag.dice_gripper, 'ros_service') as call:
             with self.assertRaisesRegex(ValueError, 'Gripper 1'):
-                diag.test_empty_close_open(robot, partial_open_90=True)
+                diag.test_empty_close_open(robot, partial_open_percent=90)
             call.assert_not_called()
         robot.close_gripper.assert_not_called()
         robot.get_current_tool_id.return_value = ToolID.GRIPPER_1
         robot.close_gripper.side_effect = lambda **_: setattr(
             robot.get_hardware_status.return_value, 'hardware_errors', [1],
         )
-        with patch.object(diag, 'ros_service', return_value=config) as call:
+        with patch.object(diag.dice_gripper, 'ros_service', return_value=config) as call:
             with self.assertRaisesRegex(ValueError, 'Hardware not ready'):
                 diag.test_empty_close_open(
-                    robot, lambda _: 'TEST EMPTY OPEN 90', watch_seconds=0, partial_open_90=True,
+                    robot, lambda _: 'TEST EMPTY OPEN 90', watch_seconds=0, partial_open_percent=90,
                 )
-            call.assert_called_once_with('/rosapi/get_param', {'name': '/niryo_robot_tools_commander/tool_list'})
+            call.assert_called_once_with(diag.ROBOT_IP, '/rosapi/get_param', {'name': '/niryo_robot_tools_commander/tool_list'})
         robot.open_gripper.assert_not_called()
         self.no_arm_or_reset(robot)
 

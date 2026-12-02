@@ -2,7 +2,7 @@ import contextlib
 import io
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -292,11 +292,52 @@ class AutoYawPickCycleTests(unittest.TestCase):
         self.mapping.auto_yaw=True
         self.mapping.yaw_reference=yaw.make_reference(self.mapping,box(0),self.workspace,self.mapping.pickup_reference)
 
-    def cycle(self,speed=10,clearance_mm=None):
+    def cycle(self,speed=10,clearance_mm=None,**options):
         with patch('builtins.input',return_value='PICK'),contextlib.redirect_stdout(io.StringIO()):
             return pickup.pick_and_place(self.robot,self.mapping,(242,190),(640,480),self.revalidate,
                                          workspace=self.workspace,box=box(30),speed_percent=speed,
-                                         clearance_mm=clearance_mm)
+                                         clearance_mm=clearance_mm,**options)
+
+    def test_partial_open_is_used_before_approach_and_at_drop(self):
+        opening_poses = []
+
+        def open_partially(**options):
+            self.assertEqual(options['speed'], 300)
+            opening_poses.append(self.robot.get_pose().to_list())
+
+        with patch.object(pickup, 'prepare_partial_open', return_value=open_partially) as prepare:
+            self.assertTrue(self.cycle(gripper_open_percent=75, robot_ip='robot'))
+        prepare.assert_called_once_with(self.robot, 75, speed=300, ip_address='robot')
+        np.testing.assert_allclose(opening_poses, [self.mapping.overview, self.mapping.drop])
+        self.robot.open_gripper.assert_not_called()
+        self.robot.close_gripper.assert_called_once()
+        np.testing.assert_allclose(self.robot.get_pose().to_list(), self.mapping.overview)
+
+    def test_unverified_reduced_close_stops_before_lift_without_default_close(self):
+        close = Mock(side_effect=ValueError('bad hold feedback'))
+        partial_open = Mock()
+        with patch.object(pickup, 'prepare_reduced_close', return_value=close) as prepare_close, \
+             patch.object(pickup, 'prepare_partial_open', return_value=partial_open):
+            with self.assertRaisesRegex(ValueError, 'bad hold feedback'):
+                self.cycle(gripper_open_percent=75, gripper_close_torque_percent=50, robot_ip='robot')
+        prepare_close.assert_called_once_with(self.robot, 50, speed=300, ip_address='robot')
+        close.assert_called_once()
+        partial_open.assert_called_once()
+        self.assertEqual(self.robot.move_linear_pose.call_count, 2)
+        self.robot.close_gripper.assert_not_called()
+
+    def test_unverified_partial_open_stops_without_full_open_or_further_arm_moves(self):
+        for opening_results, expected_moves in (([ValueError('bad feedback')], 0),
+                                                ([None, ValueError('bad feedback')], 5)):
+            with self.subTest(expected_moves=expected_moves):
+                self.setUp()
+                open_partially = Mock(side_effect=opening_results)
+                with patch.object(pickup, 'prepare_partial_open', return_value=open_partially):
+                    with self.assertRaisesRegex(ValueError, 'bad feedback'):
+                        self.cycle(gripper_open_percent=75, robot_ip='robot')
+                self.assertEqual(open_partially.call_count, len(opening_results))
+                self.assertEqual(self.robot.move_linear_pose.call_count, expected_moves)
+                self.robot.open_gripper.assert_not_called()
 
     def test_one_cycle_rotates_before_descent_retains_yaw_until_lift_and_releases_at_drop(self):
         self.enable_yaw();events=[]

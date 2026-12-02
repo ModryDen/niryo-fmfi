@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 
 from dice_camera_calibration import CameraCalibration, pose_array, read_frame, require_pose, same_orientation, orientation_distance, ANGLE_TOLERANCE, require_live_camera, move_linear_pose_compatible, wait_for_pose, OVERVIEW_ANGLE_TOLERANCE
+from dice_gripper import prepare_partial_open, prepare_reduced_close
 from dice_workspace import detect_workspace, find_ring_markers
 
 PICK_FILE = Path(__file__).with_name('dice_pick_calibration.json')
@@ -650,7 +651,8 @@ def pickup_approach_waypoints(target, overview, clearance_mm):
 
 
 def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=None, box=None,
-                   speed_percent=10, clearance_mm=None):
+                   speed_percent=10, clearance_mm=None, gripper_open_percent=None, robot_ip=None,
+                   gripper_close_torque_percent=None):
     """One confirmed cycle. Any failed command stops the remaining sequence."""
     if isinstance(speed_percent,bool) or not isinstance(speed_percent,(int,np.integer)) or not 1 <= speed_percent <= 50:
         raise ValueError("Pick upper speed must be an integer from 1 to 50 percent.")
@@ -673,9 +675,15 @@ def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=
     for pose in route:
         print(np.round(pose, 5).tolist())
     print(f'Upper approach/transfer: {speed_percent}%. Descent, rise and return: {lower_speed}%.')
+    if gripper_open_percent is not None:
+        print(f'Gripper opening: {gripper_open_percent}% of configured travel before approach and at release.')
+    if gripper_close_torque_percent is not None:
+        print(f'Closing and holding torques: {gripper_close_torque_percent}% of configured limits.')
     print('Check whole arm route, gripper opening, neighbours and drop space.')
     if input('Type PICK to execute one cycle, anything else cancels: ').strip() != 'PICK':
         return False
+    open_gripper = robot.open_gripper
+    close_gripper = robot.close_gripper
     try:
         require_pose(robot.get_pose().to_list(), calibration.overview, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE)
         if robot.get_learning_mode():
@@ -684,6 +692,16 @@ def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=
             raise ValueError('Gripper changed before pickup.')
         revalidate()
         require_gripper_healthy(robot)
+        if (gripper_open_percent is not None or gripper_close_torque_percent is not None) and not robot_ip:
+            raise ValueError('Robot IP is required for custom Gripper 1 commands.')
+        if gripper_open_percent is not None:
+            open_gripper = prepare_partial_open(
+                robot, gripper_open_percent, speed=GRIPPER_OPTIONS['speed'], ip_address=robot_ip,
+            )
+        if gripper_close_torque_percent is not None:
+            close_gripper = prepare_reduced_close(
+                robot, gripper_close_torque_percent, speed=GRIPPER_OPTIONS['speed'], ip_address=robot_ip,
+            )
     except ValueError as error:
         raise PickupPreflightError(str(error)) from error
     robot.set_arm_max_velocity(speed_percent)
@@ -711,16 +729,16 @@ def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=
         print(f'Gripper command acknowledged: {label}', flush=True)
         require_gripper_healthy(robot)
 
-    operate_gripper(robot.open_gripper, 'open before approach')
+    operate_gripper(open_gripper, 'open before approach')
     for label, pose in approach:
         move(pose, upper=True, label=label)
     move(pickup, label='descend to pickup')
-    operate_gripper(robot.close_gripper, 'close on cube')
+    operate_gripper(close_gripper, 'close on cube')
     for label, pose in rise:
         move(pose, upper=True, label=label)
     move(above_drop, upper=True, label='transfer above drop')
     move(calibration.drop, label='descend to drop')
-    operate_gripper(robot.open_gripper, 'open to release cube')
+    operate_gripper(open_gripper, 'open to release cube')
     move(above_drop, upper=True, label='lift after release')
     move(calibration.overview, upper=True, label='return to camera overview')
     if current_speed != 10:
