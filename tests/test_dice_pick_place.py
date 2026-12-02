@@ -348,13 +348,12 @@ class PickPlaceTests(unittest.TestCase):
         with patch.object(pickup, 'wait_for_pose') as wait:
             self.assertTrue(self.run_pick())
         self.assertEqual(wait.call_count, 7)
-        # Approach, lift, transfer, lift and camera return are upper movements.
-        for index in (0, 2, 3, 5, 6):
-            self.assertEqual(wait.call_args_list[index].kwargs,
-                             {'angle_tolerance': pickup.OVERVIEW_ANGLE_TOLERANCE})
-        # Never relax the check immediately before closing/opening at the work surface.
-        for index in (1, 4):
-            self.assertEqual(wait.call_args_list[index].kwargs, {})
+        # Every movement polls hardware; separate pose tolerances are preserved.
+        for index, call in enumerate(wait.call_args_list):
+            options = dict(call.kwargs)
+            self.assertTrue(callable(options.pop('health_check')))
+            expected = {'angle_tolerance': pickup.OVERVIEW_ANGLE_TOLERANCE} if index in (0,2,3,5,6) else {}
+            self.assertEqual(options, expected)
 
     def test_misplaced_fixed_target_reports_distance_without_changing_teaching(self):
         data = sample_data()

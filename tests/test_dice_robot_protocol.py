@@ -115,3 +115,22 @@ class LinearPoseProtocolTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HardwarePollingTests(unittest.TestCase):
+    def test_hardware_fault_aborts_before_reading_pose(self):
+        robot=Mock();guard=Mock(side_effect=ValueError('Tool overload'))
+        with self.assertRaisesRegex(ValueError,'Tool overload'):
+            calibration.wait_for_pose(robot,[.2,0,.4,0,1.5,0],health_check=guard)
+        robot.get_pose.assert_not_called();robot.move_linear_pose.assert_not_called()
+        guard.assert_called_once()
+
+    def test_new_fault_interrupts_pose_wait_without_timeout_or_resend(self):
+        robot=Mock();target=[.2,0,.4,0,1.5,0];wrong=list(target);wrong[2]-=.005
+        robot.get_pose.return_value.to_list.return_value=wrong
+        guard=Mock(side_effect=[None,ValueError('TTL write failure')])
+        with self.assertRaisesRegex(ValueError,'TTL write failure'):
+            calibration.wait_for_pose(robot,target,interval=0,health_check=guard)
+        self.assertEqual(robot.get_pose.call_count,1)
+        self.assertEqual(guard.call_count,2)
+        robot.move_linear_pose.assert_not_called()

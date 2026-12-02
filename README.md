@@ -672,3 +672,54 @@ readings before saving. It retains the measured six values and the original
 Learning Mode, or hardware error rejects the record and preserves the old one.
 Confirm success by both `Record N saved` and the updated XYZ shown in the menu;
 typing RECORD alone is not a successful save. This wait sends no motion commands.
+
+
+### Confirmed full cycle with automatic yaw
+
+After physical previews verify position and rotation with unchanged board, robot
+base and tool/camera mounting, use the matching saved jaw reference for one
+confirmed area pick/place cycle. Start at the saved camera overview with an empty
+gripper and clear transfer/drop space. Every cycle requires P and PICK.
+
+```powershell
+.\.venv\Scripts\python.exe .\experiments\vision\dice_object_detection-rectified.py --enable-motion --refresh-area-view --board-area --auto-yaw --pick-speed 50
+```
+
+BOARD FIXED records only the session view. Select one stable non-glare die in a
+physically checked area. Inspect the printed route before PICK. The cycle opens,
+approaches with calculated yaw, descends to taught grip Z, closes, rises vertically
+with pickup yaw, transfers/rotates at overview height, descends to the taught drop,
+opens, rises, and returns to overview. Completion confirms commands, not physical
+grasp success. Camera/scene, board, tool, pose feedback and hardware checks remain.
+A motion/hardware error stops without a retry, reset, release or recovery movement.
+--use-alignment remains preview-only; old failed samples are not used automatically.
+
+--pick-speed 50 selects 50% upper approach/transfer and 20% descent, lift and return.
+The full-cycle default is 10%; completing a cycle resets the arm speed to 10%.
+Gripper speed is separately 300, matching the configured Ned Gripper 1 default;
+SDK torque percentages are for Ned2 and are not established Ned1 torque limits.
+A passing empty test does not prove release under load or cure an earlier overload.
+
+### Isolating a gripper overload
+
+With an empty, unobstructed gripper and manual controls released, run:
+
+```powershell
+.\.venv\Scripts\python.exe .\diagnostics\check_gripper_open.py --close-open
+```
+
+Confirm TEST EMPTY CLOSE OPEN. The test closes once at speed 300, reads status for
+15 seconds, then only if healthy opens once and reads status for 15 seconds. No
+arm commands, resets or retries are sent. A closing fault prevents opening. The
+mode without --close-open only tests opening, which may be redundant if already
+open. Studio OPEN/CLOSE working does not establish that the hardware fault flag
+has cleared. Faults require investigation before continuing the full cycle.
+
+
+During a full pick/place cycle, each pose-wait polling iteration now checks motor
+health before reading/accepting pose feedback. A new hardware error aborts at once
+instead of being obscured by a later position-settling timeout. The original
+2 mm position and orientation tolerances are unchanged; there are no corrective
+moves, retries or automatic return after a fault. A persistent measured offset
+is not solved by waiting longer. Hardware/TTL write errors and trajectory tracking
+errors require investigation before resuming physical tests, especially at 50%.

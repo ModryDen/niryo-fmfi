@@ -282,3 +282,178 @@ class LiveAlignmentTests(unittest.TestCase):
                 pickup.save_alignment_measurement({},path=path)
             self.assertTrue(json.loads(path.read_text())['keep'])
             self.assertEqual(json.loads(history.read_text())['version'],99)
+
+
+class AutoYawPickCycleTests(unittest.TestCase):
+    setUp=LowerPreviewTests.setUp
+    move=LowerPreviewTests.move
+
+    def enable_yaw(self):
+        self.mapping.auto_yaw=True
+        self.mapping.yaw_reference=yaw.make_reference(self.mapping,box(0),self.workspace,self.mapping.pickup_reference)
+
+    def cycle(self,speed=10,clearance_mm=None):
+        with patch('builtins.input',return_value='PICK'),contextlib.redirect_stdout(io.StringIO()):
+            return pickup.pick_and_place(self.robot,self.mapping,(242,190),(640,480),self.revalidate,
+                                         workspace=self.workspace,box=box(30),speed_percent=speed,
+                                         clearance_mm=clearance_mm)
+
+    def test_one_cycle_rotates_before_descent_retains_yaw_until_lift_and_releases_at_drop(self):
+        self.enable_yaw();events=[]
+        def move(pose):
+            events.append(('move',np.asarray(pose).copy()));self.move(pose)
+        self.robot.move_linear_pose.side_effect=move
+        self.robot.open_gripper.side_effect=lambda **kw:events.append(('open',None))
+        self.robot.close_gripper.side_effect=lambda **kw:events.append(('close',None))
+        self.assertTrue(self.cycle())
+        self.assertEqual([e[0] for e in events],['open','move','move','close','move','move','move','open','move','move'])
+        moves=[e[1] for e in events if e[0]=='move']
+        self.assertEqual(len(moves),7)
+        for pose in moves[:3]:self.assertAlmostEqual(pose[5],np.deg2rad(30),places=5)
+        np.testing.assert_array_equal(moves[0][:2],moves[1][:2])
+        np.testing.assert_array_equal(moves[1][:2],moves[2][:2])
+        self.assertEqual([p[2] for p in moves[:4]],[.4,.2,.4,.4])
+        np.testing.assert_allclose(moves[4],self.mapping.drop)
+        np.testing.assert_allclose(moves[-1],self.mapping.overview)
+        self.robot.set_arm_max_velocity.assert_called_once_with(10)
+        self.revalidate.assert_called_once()
+
+    def test_missing_yaw_reference_blocks_every_actuator(self):
+        self.enable_yaw();self.mapping.yaw_reference=None
+        with self.assertRaises(ValueError):self.cycle()
+        self.robot.set_arm_max_velocity.assert_not_called()
+        self.robot.open_gripper.assert_not_called();self.robot.move_linear_pose.assert_not_called()
+
+    def test_failed_rotated_descent_never_closes_gripper_or_recovers(self):
+        self.enable_yaw()
+        def move(pose):
+            if self.robot.move_linear_pose.call_count==2:raise RuntimeError('trajectory aborted')
+            self.move(pose)
+        self.robot.move_linear_pose.side_effect=move
+        with self.assertRaisesRegex(RuntimeError,'trajectory aborted'):self.cycle()
+        self.assertEqual(self.robot.move_linear_pose.call_count,2)
+        self.robot.open_gripper.assert_called_once();self.robot.close_gripper.assert_not_called()
+
+    def test_changed_scene_after_confirmation_blocks_every_actuator(self):
+        self.enable_yaw();self.revalidate.side_effect=ValueError('die moved')
+        with self.assertRaises(pickup.PickupPreflightError):self.cycle()
+        self.robot.open_gripper.assert_not_called();self.robot.close_gripper.assert_not_called()
+        self.robot.move_linear_pose.assert_not_called()
+
+    def test_fast_pick_uses_fifty_above_and_twenty_for_descent_lift_return(self):
+        self.enable_yaw();speed=[None];speeds=[]
+        self.robot.set_arm_max_velocity.side_effect=lambda n:speed.__setitem__(0,n)
+        def move(pose):speeds.append(speed[0]);self.move(pose)
+        self.robot.move_linear_pose.side_effect=move
+        self.cycle(50)
+        self.assertEqual(speeds,[50,20,20,50,20,20,20]);self.assertEqual(speed[0],10)
+
+    def test_invalid_full_pick_speed_never_actuates(self):
+        for speed in (0,51,True,float('nan')):
+            with self.assertRaises(ValueError):self.cycle(speed)
+        self.robot.open_gripper.assert_not_called();self.robot.close_gripper.assert_not_called()
+        self.robot.move_linear_pose.assert_not_called();self.robot.set_arm_max_velocity.assert_not_called()
+
+    def test_tool_error_still_blocks_fast_pick(self):
+        self.enable_yaw();self.robot.get_hardware_status.return_value.hardware_errors=[1]
+        self.robot.get_hardware_status.return_value.motor_names=['Tool']
+        with self.assertRaises(pickup.PickupPreflightError):self.cycle(50)
+        self.robot.open_gripper.assert_not_called();self.robot.close_gripper.assert_not_called()
+        self.robot.move_linear_pose.assert_not_called();self.robot.set_arm_max_velocity.assert_not_called()
+
+    def test_fast_arm_cycle_uses_default_gripper_speed_three_hundred(self):
+        self.enable_yaw();self.cycle(50)
+        self.assertEqual(self.robot.open_gripper.call_count,2)
+        self.assertEqual(self.robot.close_gripper.call_count,1)
+        for call in self.robot.open_gripper.call_args_list+self.robot.close_gripper.call_args_list:
+            self.assertEqual(call.kwargs['speed'], 300)
+
+
+    def test_motor_fault_during_lift_stops_before_transfer_or_return(self):
+        self.enable_yaw()
+        original=self.robot.move_linear_pose.side_effect
+        def move(pose):
+            original(pose)
+            if self.robot.move_linear_pose.call_count==3:
+                self.robot.get_hardware_status.return_value.motor_names=['Tool']
+                self.robot.get_hardware_status.return_value.hardware_errors=[1]
+        self.robot.move_linear_pose.side_effect=move
+        with self.assertRaisesRegex(ValueError,'hardware errors'):
+            self.cycle(50)
+        self.assertEqual(self.robot.move_linear_pose.call_count,3)
+        self.assertEqual(self.robot.close_gripper.call_count,1)
+        self.assertEqual(self.robot.open_gripper.call_count,1)
+
+
+    def test_pick_uses_preview_waypoints_and_speeds_then_places_and_returns(self):
+        self.enable_yaw()
+        speeds = []
+        current_speed = None
+
+        def set_speed(speed):
+            nonlocal current_speed
+            current_speed = speed
+
+        def move(pose):
+            speeds.append(current_speed)
+            self.move(pose)
+
+        self.robot.set_arm_max_velocity.side_effect = set_speed
+        self.robot.move_linear_pose.side_effect = move
+        with patch('builtins.input', side_effect=['PREVIEW', 'RETURN']), contextlib.redirect_stdout(io.StringIO()):
+            pickup.preview_pick(
+                self.robot, self.mapping, (242, 190), (640, 480), self.revalidate,
+                workspace=self.workspace, box=box(30), speed_percent=50, clearance_mm=30,
+            )
+        preview = [call.args[0] for call in self.robot.move_linear_pose.call_args_list]
+        preview_speeds = speeds.copy()
+        self.robot.move_linear_pose.reset_mock()
+        speeds.clear()
+        self.assertTrue(self.cycle(50, clearance_mm=30))
+        picked = [call.args[0] for call in self.robot.move_linear_pose.call_args_list]
+        self.assertEqual(len(picked), 9)
+        for preview_index, pick_index in enumerate((0, 1, 4, 8)):
+            np.testing.assert_array_equal(preview[preview_index], picked[pick_index])
+            self.assertEqual(preview_speeds[preview_index], speeds[pick_index])
+        np.testing.assert_array_equal(picked[1], picked[3])
+        self.assertAlmostEqual(picked[2][2], .2)
+        np.testing.assert_allclose(picked[6], self.mapping.drop)
+        self.robot.close_gripper.assert_called_once()
+        self.assertEqual(self.robot.open_gripper.call_count, 2)
+
+
+    def test_log_separates_drop_descent_fault_from_release_fault(self):
+        for fault_stage in ('descent', 'release'):
+            with self.subTest(fault_stage=fault_stage):
+                self.setUp()
+                self.enable_yaw()
+                status = self.robot.get_hardware_status.return_value
+
+                def flag_tool_fault():
+                    status.motor_names = ['Tool']
+                    status.hardware_errors = [1]
+
+                def move(pose):
+                    self.move(pose)
+                    if fault_stage == 'descent' and np.allclose(pose, self.mapping.drop):
+                        flag_tool_fault()
+
+                def open_gripper(**options):
+                    if fault_stage == 'release' and self.robot.open_gripper.call_count == 2:
+                        flag_tool_fault()
+
+                self.robot.move_linear_pose.side_effect = move
+                self.robot.open_gripper.side_effect = open_gripper
+                output = io.StringIO()
+                with patch('builtins.input', return_value='PICK'), contextlib.redirect_stdout(output):
+                    with self.assertRaisesRegex(ValueError, 'hardware errors'):
+                        pickup.pick_and_place(
+                            self.robot, self.mapping, (242, 190), (640, 480), self.revalidate,
+                            workspace=self.workspace, box=box(30), clearance_mm=30,
+                        )
+                log = output.getvalue()
+                self.assertIn('Pick/place stage: descend to drop', log)
+                self.assertNotIn('Pick/place stage: lift after release', log)
+                release_logged = 'Pick/place stage: open to release cube' in log
+                self.assertEqual(release_logged, fault_stage == 'release')
+                self.assertEqual(self.robot.open_gripper.call_count, 2 if release_logged else 1)

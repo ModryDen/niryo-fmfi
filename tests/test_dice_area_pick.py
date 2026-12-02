@@ -128,8 +128,13 @@ class AreaMotionTests(unittest.TestCase):
             return function(self.robot, self.mapping, (242, 190), (640, 480),
                             self.revalidate, workspace=self.workspace)
 
-    def test_preview_uses_selected_xy_and_never_descends_or_actuates_gripper(self):
-        self.assertTrue(self.call(pickup.preview_pick, 'PREVIEW'))
+    def test_slow_preview_uses_selected_xy_without_speedup_descent_or_gripper_commands(self):
+        with patch('builtins.input', return_value='PREVIEW'), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(pickup.preview_pick(
+                self.robot, self.mapping, (242, 190), (640, 480), self.revalidate,
+                workspace=self.workspace, speed_percent=10,
+            ))
+        self.robot.set_arm_max_velocity.assert_called_once_with(10)
         self.revalidate.assert_called_once()
         moves = [call.args[0] for call in self.robot.move_linear_pose.call_args_list]
         self.assertEqual(len(moves), 2)

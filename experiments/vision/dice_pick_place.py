@@ -9,8 +9,8 @@ from dice_workspace import detect_workspace, find_ring_markers
 
 PICK_FILE = Path(__file__).with_name('dice_pick_calibration.json')
 PICK_DRAFT_FILE = Path(__file__).with_name('dice_pick_draft.json')
-# Gentle first trials with light dice; avoid SDK defaults of full peak torque
-# and 20-30% continuous holding effort at the mechanical stops.
+# Use the default speed configured for Gripper 1 on Ned1.
+# Torque percentages apply to Ned2 only, not verified Ned1 effort limits.
 GRIPPER_OPTIONS = dict(speed=300, max_torque_percentage=30, hold_torque_percentage=10)
 
 
@@ -632,21 +632,48 @@ class PickupPreflightError(ValueError):
     """Rejected before any actuator command; it is safe to keep detecting."""
 
 
-def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=None, box=None):
+def pickup_approach_waypoints(target, overview, clearance_mm):
+    """Share the upper and optional inspection poses between PREVIEW and PICK."""
+    above = target.copy()
+    above[2] = overview[2]
+    if above[2] <= target[2] + .002:
+        raise ValueError('Overview must be above the taught pickup height.')
+    if clearance_mm is None:
+        return above, None
+    if not np.isfinite(clearance_mm) or clearance_mm < 30:
+        raise ValueError('Inspection clearance must be at least 30 mm ABOVE taught grip height.')
+    inspection = target.copy()
+    inspection[2] += clearance_mm / 1000
+    if inspection[2] >= above[2] - .002:
+        raise ValueError('Inspection height must be below the overview.')
+    return above, inspection
+
+
+def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=None, box=None,
+                   speed_percent=10, clearance_mm=None):
     """One confirmed cycle. Any failed command stops the remaining sequence."""
+    if isinstance(speed_percent,bool) or not isinstance(speed_percent,(int,np.integer)) or not 1 <= speed_percent <= 50:
+        raise ValueError("Pick upper speed must be an integer from 1 to 50 percent.")
+    lower_speed = min(speed_percent,20)
     require_pose(robot.get_pose().to_list(), calibration.overview, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE)
     if gripper_name(robot) != calibration.tool:
         raise ValueError('Gripper changed. Re-teach pickup.')
     pickup = resolve_pick_target(calibration, pixel, image_size, workspace, box=box)
-    above_pick = pickup.copy()
-    above_pick[2] = calibration.overview[2]
+    above_pick, inspection = pickup_approach_waypoints(pickup, calibration.overview, clearance_mm)
     above_drop = calibration.drop.copy()
     above_drop[2] = calibration.overview[2]
-    route = [above_pick, pickup, above_pick, above_drop, calibration.drop, above_drop, calibration.overview]
+    approach = [('upper approach', above_pick)]
+    rise = [('lift after pickup', above_pick)]
+    if inspection is not None:
+        approach.append(('lower inspection', inspection))
+        rise.insert(0, ('rise to inspection height', inspection))
+    route = [pose for _, pose in approach] + [pickup] + [pose for _, pose in rise]
+    route.extend([above_drop, calibration.drop, above_drop, calibration.overview])
     print('Pick/place tool poses [metres, radians]:')
     for pose in route:
         print(np.round(pose, 5).tolist())
-    print('Check whole arm route, gripper opening, neighbours and drop space. Speed remains at 10%.')
+    print(f'Upper approach/transfer: {speed_percent}%. Descent, rise and return: {lower_speed}%.')
+    print('Check whole arm route, gripper opening, neighbours and drop space.')
     if input('Type PICK to execute one cycle, anything else cancels: ').strip() != 'PICK':
         return False
     try:
@@ -659,31 +686,45 @@ def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=
         require_gripper_healthy(robot)
     except ValueError as error:
         raise PickupPreflightError(str(error)) from error
-    robot.set_arm_max_velocity(10)
-    print('Gripper: speed 300, peak effort 30%, holding effort 10%.')
+    robot.set_arm_max_velocity(speed_percent)
+    current_speed = speed_percent
+    print(f"Gripper speed {GRIPPER_OPTIONS['speed']}. SDK torque percentages 30/10 apply to Ned2 only.")
 
     def move(pose, upper=False, label='move'):
+        nonlocal current_speed
+        stage_speed = speed_percent if label in ('upper approach','transfer above drop') else lower_speed
+        if stage_speed != current_speed:
+            robot.set_arm_max_velocity(stage_speed)
+            current_speed = stage_speed
         print(f'Pick/place stage: {label}', flush=True)
         move_linear_pose_compatible(robot, pose)
         if upper:
-            wait_for_pose(robot, pose, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE)
+            wait_for_pose(robot, pose, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE,
+                          health_check=lambda: require_gripper_healthy(robot))
         else:
-            wait_for_pose(robot, pose)
+            wait_for_pose(robot, pose, health_check=lambda: require_gripper_healthy(robot))
         require_gripper_healthy(robot)
 
-    robot.open_gripper(**GRIPPER_OPTIONS)
-    require_gripper_healthy(robot)
-    move(above_pick, upper=True, label='upper approach')
+    def operate_gripper(command, label):
+        print(f'Pick/place stage: {label}', flush=True)
+        command(**GRIPPER_OPTIONS)
+        print(f'Gripper command acknowledged: {label}', flush=True)
+        require_gripper_healthy(robot)
+
+    operate_gripper(robot.open_gripper, 'open before approach')
+    for label, pose in approach:
+        move(pose, upper=True, label=label)
     move(pickup, label='descend to pickup')
-    robot.close_gripper(**GRIPPER_OPTIONS)
-    require_gripper_healthy(robot)
-    move(above_pick, upper=True, label='lift after pickup')
+    operate_gripper(robot.close_gripper, 'close on cube')
+    for label, pose in rise:
+        move(pose, upper=True, label=label)
     move(above_drop, upper=True, label='transfer above drop')
     move(calibration.drop, label='descend to drop')
-    robot.open_gripper(**GRIPPER_OPTIONS)
-    require_gripper_healthy(robot)
+    operate_gripper(robot.open_gripper, 'open to release cube')
     move(above_drop, upper=True, label='lift after release')
     move(calibration.overview, upper=True, label='return to camera overview')
+    if current_speed != 10:
+        robot.set_arm_max_velocity(10)
     return True
 
 
@@ -712,18 +753,8 @@ def preview_pick(robot, calibration, pixel, image_size, revalidate, workspace=No
     require_pose(robot.get_pose().to_list(), calibration.overview,
                  angle_tolerance=OVERVIEW_ANGLE_TOLERANCE)
     target = resolve_pick_target(calibration, pixel, image_size, workspace, box=box)
-    above = target.copy()
-    above[2] = calibration.overview[2]
-    if above[2] <= target[2] + .002:
-        raise ValueError('Overview must be above the taught pickup height.')
-    lower = None
-    if clearance_mm is not None:
-        if not np.isfinite(clearance_mm) or clearance_mm < 30:
-            raise ValueError('Preview clearance must be at least 30 mm ABOVE taught grip height.')
-        lower = target.copy()
-        lower[2] = target[2] + clearance_mm / 1000
-        if lower[2] >= above[2] - .002:
-            raise ValueError('Preview inspection height must be below the overview.')
+    above, lower = pickup_approach_waypoints(target, calibration.overview, clearance_mm)
+    if lower is not None:
         print('LOW PREVIEW: no gripper commands. Inspect the WHOLE arm route before confirming.')
         print('Inspection pose:', np.round(lower,6).tolist())
         print('Height is relative to taught tool grip Z, not a measured clearance from the table.')
@@ -731,7 +762,10 @@ def preview_pick(robot, calibration, pixel, image_size, revalidate, workspace=No
         print('PREVIEW ONLY: upper approach and return. No descent or gripper commands.')
     print('Calculated pickup XYZ/RPY (NOT executed):', np.round(target, 6).tolist())
     print('Executed upper pose:', np.round(above, 6).tolist())
-    print(f'Upper approach speed: {speed_percent}%. Lower inspection, rise and return: 20%. Check the whole arm path.')
+    lower_speed = min(speed_percent, 20)
+    print(f'Upper approach speed: {speed_percent}%. Return: {lower_speed}%. Check the whole arm path.')
+    if lower is not None:
+        print(f'Lower inspection and rise: {lower_speed}%.')
     if input('Type PREVIEW to execute, anything else cancels: ').strip() != 'PREVIEW':
         return False
     try:
@@ -752,7 +786,7 @@ def preview_pick(robot, calibration, pixel, image_size, revalidate, workspace=No
         route.extend([('lower inspection', lower), ('rise after inspection', above)])
     route.append(('return to overview', calibration.overview))
     for label, pose in route:
-        stage_speed = speed_percent if label == 'upper preview' else 20
+        stage_speed = speed_percent if label == 'upper preview' else lower_speed
         if stage_speed != current_speed:
             robot.set_arm_max_velocity(stage_speed)
             current_speed = stage_speed

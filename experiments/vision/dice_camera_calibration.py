@@ -141,14 +141,16 @@ def require_pose(actual, expected, angle_tolerance=ANGLE_TOLERANCE):
 
 
 
-def wait_for_pose(robot, expected, timeout=10.0, interval=.1, angle_tolerance=ANGLE_TOLERANCE):
-    """Wait for two matching readings after a command; never resend motion."""
+def wait_for_pose(robot, expected, timeout=10.0, interval=.1, angle_tolerance=ANGLE_TOLERANCE, health_check=None):
+    """Wait for two matching readings; optional health faults abort immediately."""
     import time
     expected = pose_array(expected)
     deadline = time.monotonic() + timeout
     matching = 0
     last_error = None
     while True:
+        if health_check is not None:
+            health_check()  # Outside pose-mismatch handling: never wait through a motor fault.
         try:
             require_pose(robot.get_pose().to_list(), expected, angle_tolerance=angle_tolerance)
             matching += 1

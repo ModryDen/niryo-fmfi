@@ -403,14 +403,18 @@ def main():
     parser.add_argument("--board-area", action="store_true",
                         help="Extend the planar pickup mapping to M1-M4; verify edge positions with --preview-pick first.")
     parser.add_argument('--preview-clearance-mm', type=float,
-                        help='Lower preview to this distance above taught grip Z (minimum 30 mm); pauses until RETURN.')
-    parser.add_argument('--auto-yaw', action='store_true', help='Align jaw rotation to cube edges using a reference taught with Y.')
+                        help='Inspection waypoint above taught grip Z (minimum 30 mm). PREVIEW pauses there; PICK descends from it to grip.')
+    parser.add_argument('--auto-yaw', action='store_true', help='Align jaw rotation to cube edges using a reference taught with Y; preview or one confirmed pick/place cycle.')
     parser.add_argument('--preview-speed', type=int, default=None, choices=range(1,51),
-                        help='Upper approach speed for preview, default 50 percent; inspection, rise and return use 20 percent.')
+                        help='Upper preview approach speed (default 50 percent). Lower legs and return are capped at 20 percent.')
     parser.add_argument('--live-align', action='store_true', help='Live manual XY alignment at lower preview height; no descent or grip.')
     parser.add_argument('--teach-alignment', action='store_true', help='Collect centred and parallel manual XY/yaw examples for automatic compensation.')
     parser.add_argument('--use-alignment', action='store_true', help='Apply checked learned XY/yaw compensation in preview only.')
+    parser.add_argument('--pick-speed',type=int,choices=range(1,51),default=10,
+                        help='Full-cycle upper approach/transfer speed; descent, rise and return capped at 20 percent.')
     args = parser.parse_args()
+    if args.pick_speed != 10 and (not args.enable_motion or args.preview_pick):
+        parser.error('--pick-speed is available only in full-cycle --enable-motion mode, without --preview-pick.')
     if args.teach_alignment and args.use_alignment:
         parser.error('Choose teaching OR using alignment, not both.')
     if (args.teach_alignment or args.use_alignment) and (not args.preview_pick or not args.auto_yaw or args.preview_clearance_mm != 30):
@@ -423,10 +427,10 @@ def main():
         parser.error('--live-align requires --preview-pick and --preview-clearance-mm.')
     if args.preview_speed != 10 and not args.preview_pick:
         parser.error('--preview-speed is available only with --preview-pick.')
-    if args.preview_clearance_mm is not None and (not args.preview_pick or not np.isfinite(args.preview_clearance_mm) or args.preview_clearance_mm < 30):
-        parser.error('--preview-clearance-mm requires --preview-pick and a value of at least 30.')
-    if args.auto_yaw and (not args.enable_motion or not args.preview_pick or args.taught_target is not None):
-        parser.error('--auto-yaw currently requires general --preview-pick mode; verify rotation and tool offset before gripping.')
+    if args.preview_clearance_mm is not None and (not args.enable_motion or not np.isfinite(args.preview_clearance_mm) or args.preview_clearance_mm < 30):
+        parser.error('--preview-clearance-mm requires --enable-motion and a value of at least 30.')
+    if args.auto_yaw and (not args.enable_motion or args.taught_target is not None):
+        parser.error('--auto-yaw requires --enable-motion in general area mode, without --taught-target.')
     if args.board_area and (not args.enable_motion or args.taught_target is not None):
         parser.error("--board-area requires --enable-motion and general mode.")
     if args.refresh_area_view and (not args.enable_motion or args.taught_target is not None):
@@ -715,8 +719,9 @@ def main():
                 try:
                     execute = preview_pick if args.preview_pick else pick_and_place
                     options = dict(workspace=workspace, box=selected['box'])
-                    if args.preview_pick:
+                    if args.preview_clearance_mm is not None:
                         options['clearance_mm'] = args.preview_clearance_mm
+                    if args.preview_pick:
                         options['speed_percent'] = args.preview_speed
                         if args.live_align:
                             on_record = None
@@ -724,6 +729,8 @@ def main():
                                 from dice_alignment_calibration import append_sample
                                 on_record = lambda report: append_sample(pick_calibration,report)
                             options['inspection_callback'] = lambda pose: live_inspection(robot, pose, intrinsics, ROBOT_IP, on_record=on_record)
+                    if not args.preview_pick:
+                        options['speed_percent'] = args.pick_speed
                     completed = execute(robot, pick_calibration, selected["center"],
                                         (frame.shape[1], frame.shape[0]), revalidate, **options)
                 except PickupPreflightError as error:
