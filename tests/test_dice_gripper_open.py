@@ -155,6 +155,27 @@ class EmptyCloseOpenTests(unittest.TestCase):
         robot.close_gripper.assert_not_called()
         self.no_arm_or_reset(robot)
 
+    def test_empty_cycle_combines_the_reduced_close_and_partial_open(self):
+        robot, config = self.partial_robot()
+        responses = [
+            config, config,
+            {'state': 17}, {'status': 1, 'value': 64},
+            {'state': 16}, {'status': 1, 'value': 503},
+        ]
+        with patch.object(diag.dice_gripper, 'ros_service', side_effect=responses) as call:
+            self.assertTrue(diag.test_empty_close_open(
+                robot, lambda _: 'TEST EMPTY OPEN 75', watch_seconds=0,
+                partial_open_percent=75, gripper_close_torque_percent=50,
+            ))
+        self.assertEqual(call.call_args_list[2].args, (diag.ROBOT_IP, '/niryo_robot/tools/close_gripper', {
+            'id': 11, 'position': 220, 'speed': 300, 'hold_torque': 64, 'max_torque': 512,
+        }))
+        self.assertEqual(call.call_args_list[4].args[1], '/niryo_robot/tools/open_gripper')
+        self.assertEqual(call.call_args_list[4].args[2]['position'], 505)
+        robot.close_gripper.assert_not_called()
+        robot.open_gripper.assert_not_called()
+        self.no_arm_or_reset(robot)
+
     def test_partial_open_commands_one_configured_position_and_checks_feedback(self):
         for percent, position in ((90, 562), (75, 505)):
             with self.subTest(percent=percent):

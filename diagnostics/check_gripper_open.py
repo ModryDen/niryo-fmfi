@@ -42,7 +42,7 @@ def test_empty_open(robot, confirm=input, watch_seconds=15):
 
 
 def test_empty_close_open(robot, confirm=input, watch_seconds=15, after_open_seconds=None,
-                          partial_open_percent=None, reclose_after_open=False):
+                          partial_open_percent=None, reclose_after_open=False, gripper_close_torque_percent=None):
     if partial_open_percent is not None and reclose_after_open:
         raise ValueError('Test partial opening and immediate reclose separately.')
     if after_open_seconds is None:
@@ -52,7 +52,12 @@ def test_empty_close_open(robot, confirm=input, watch_seconds=15, after_open_sec
     require_healthy(robot.get_hardware_status())
     if robot.get_learning_mode():
         raise ValueError('Disable Learning Mode and release manual controls first.')
+    close_command = robot.close_gripper
     open_command = robot.open_gripper
+    if gripper_close_torque_percent is not None:
+        close_command = dice_gripper.prepare_reduced_close(
+            robot, gripper_close_torque_percent, speed=DEFAULT_GRIPPER_SPEED, ip_address=ROBOT_IP,
+        )
     if partial_open_percent is not None:
         open_command = dice_gripper.prepare_partial_open(
             robot, partial_open_percent, speed=DEFAULT_GRIPPER_SPEED, ip_address=ROBOT_IP,
@@ -71,12 +76,12 @@ def test_empty_close_open(robot, confirm=input, watch_seconds=15, after_open_sec
         print('Cancelled. No actuator command sent.')
         return False
     stages = [
-        ('close empty gripper', robot.close_gripper, watch_seconds),
+        ('close empty gripper', close_command, watch_seconds),
         (f'reopen empty gripper to {partial_open_percent}%' if partial_open_percent is not None else 'reopen empty gripper',
          open_command, 0 if reclose_after_open else after_open_seconds),
     ]
     if reclose_after_open:
-        stages.append(('close again after opening', robot.close_gripper, after_open_seconds))
+        stages.append(('close again after opening', close_command, after_open_seconds))
     for label, command, seconds in stages:
         require_healthy(robot.get_hardware_status())
         if robot.get_learning_mode():
@@ -110,17 +115,24 @@ def main():
                          help='Use the specified percentage (1 to 99) of configured Gripper 1 travel.')
     parser.add_argument('--reclose-after-open', action='store_true',
                         help='After a full empty opening, close again immediately if the hardware is healthy.')
+    parser.add_argument('--gripper-close-torque-percent', type=int,
+                        help='Use 1 to 99 percent of configured Gripper 1 closing and holding torque limits.')
     args=parser.parse_args()
     if args.reclose_after_open and (not args.close_open or args.partial_open_percent is not None):
         parser.error('--reclose-after-open requires --close-open without partial opening.')
     if args.partial_open_percent is not None and (not args.close_open or not 1 <= args.partial_open_percent <= 99):
         parser.error('Partial opening requires --close-open and a value between 1 and 99.')
+    if args.gripper_close_torque_percent is not None and (
+        not args.close_open or not 1 <= args.gripper_close_torque_percent <= 99
+    ):
+        parser.error('--gripper-close-torque-percent requires --close-open and a value between 1 and 99.')
     robot=None
     try:
         robot=NiryoRobot(ROBOT_IP)
         if args.close_open:
             test_empty_close_open(robot, after_open_seconds=60, partial_open_percent=args.partial_open_percent,
-                                  reclose_after_open=args.reclose_after_open)
+                                  reclose_after_open=args.reclose_after_open,
+                                  gripper_close_torque_percent=args.gripper_close_torque_percent)
         else:
             test_empty_open(robot)
     except Exception as error:
