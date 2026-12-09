@@ -1,7 +1,7 @@
 # Niryo Dice Counting & Sorting
 
 Project for **Praktický robotický seminár** (*Practical Robotics Seminar*) at FMFI UK.
-
+.\.venv\Scripts\python.exe .\experiments\vision\dice_object_detection-rectified.py --enable-motion --refresh-area-view --board-area --auto-yaw --pick-speed 50 --gripper-open-percent 80 --gripper-close-torque-percent 50 --drop-raise-mm 35 --recover-tool-overload
 Using computer vision and image processing to detect, count, and sort dice using the Niryo Ned robot.
 
 ## Setup
@@ -461,11 +461,11 @@ before actuating and after each gripper command; reported motor errors block
 further movement. Clear hardware faults in Studio before retrying a cycle.
 
 Pose settling waits up to 10 seconds with the same accuracy limits.
-The trial gripper settings are speed 300, peak effort 30%, holding effort 10%,
-to reduce effort compared with SDK defaults. A successful grasp must still be
-verified physically; these settings are not a guarantee of grip strength.
-Hardware status is checked after every settled arm move as well as gripper
-commands; a delayed reported overload stops descent or the next action.
+Full cycles send gripper speed 150. The SDK peak and holding effort settings
+of 30% and 10% apply to Ned2. A successful grasp still needs physical verification.
+After each gripper command, the program polls hardware status for two seconds
+before moving the arm. It identifies the gripper stage if hardware reports a
+fault in that interval.
 
 After joint recalibration, diagnostics/check_empty_approach.py offers an empty
 arm test above taught target 5 and back. It requires a clear overview above
@@ -482,10 +482,12 @@ upper camera pose: pickup, drop, and the approach before descent retain the
 original 0.02 rad angular check. Board-image validation remains mandatory
 before pickup. The empty approach report records each stage angular limit.
 
-The 2-degree angular limit now applies consistently to all upper approaches,
-lifts, transfers and camera returns, including both legs of the empty-arm test.
-Pickup and drop endpoints retain the strict 0.02 rad check immediately before
-gripper actuation. The position limit remains 2 mm everywhere. Pick/place prints
+The angular limit is 2 degrees for upper movements and both legs of the
+empty-arm test. The full-cycle lift after closing on a cube allows 2.1 degrees
+at overview height.
+Pickup and the original taught drop use 0.02 rad before gripper actuation.
+A release raised with --drop-raise-mm allows 1.3 degrees.
+The position limit remains 2 mm everywhere. Pick/place prints
 each movement stage so a stopped cycle can be identified without guessing.
 
 Before pickup planning and again after confirmation, the detector verifies
@@ -674,6 +676,12 @@ Confirm success by both `Record N saved` and the updated XYZ shown in the menu;
 typing RECORD alone is not a successful save. This wait sends no motion commands.
 
 
+Double-click Start-Niryo.cmd for one-click picking. With the taught board and
+mounting in place, an empty gripper and a clear route, click a detected die in
+the camera window to run one cycle. Esc or Q closes the window. After tool
+recovery, check that the gripper is empty before restarting the launcher.
+
+
 ### Confirmed full cycle with automatic yaw
 
 After physical previews verify position and rotation with unchanged board, robot
@@ -691,13 +699,18 @@ approaches with calculated yaw, descends to taught grip Z, closes, rises vertica
 with pickup yaw, transfers/rotates at overview height, descends to the taught drop,
 opens, rises, and returns to overview. Completion confirms commands, not physical
 grasp success. Camera/scene, board, tool, pose feedback and hardware checks remain.
-A motion/hardware error stops without a retry, reset, release or recovery movement.
+A motion/hardware error stops the cycle. With --recover-tool-overload, a confirmed
+Ned Gripper 1 overload at a verified pose allows one tool reboot. After the tool
+and arm report healthy, the robot lifts vertically and returns to overview at
+10%. A reboot can drop a held die. Keep the area beneath the route clear.
+Check the die and select it again before confirming another PICK.
 --use-alignment remains preview-only; old failed samples are not used automatically.
 
 --pick-speed 50 selects 50% upper approach/transfer and 20% descent, lift and return.
 The full-cycle default is 10%; completing a cycle resets the arm speed to 10%.
-Gripper speed is separately 300, matching the configured Ned Gripper 1 default;
-SDK torque percentages are for Ned2 and are not established Ned1 torque limits.
+The full cycle sends gripper speed 150 independently of the arm speed.
+On the Ned XL-320 Gripper 1, --gripper-close-torque-percent scales the
+configured closing and holding torque limits.
 A passing empty test does not prove release under load or cure an earlier overload.
 
 ### Isolating a gripper overload
@@ -719,7 +732,7 @@ has cleared. Faults require investigation before continuing the full cycle.
 During a full pick/place cycle, each pose-wait polling iteration now checks motor
 health before reading/accepting pose feedback. A new hardware error aborts at once
 instead of being obscured by a later position-settling timeout. The original
-2 mm position and orientation tolerances are unchanged; there are no corrective
-moves, retries or automatic return after a fault. A persistent measured offset
+2 mm position limit applies throughout. The failed motion or gripper command is
+never retried. A persistent measured offset
 is not solved by waiting longer. Hardware/TTL write errors and trajectory tracking
 errors require investigation before resuming physical tests, especially at 50%.

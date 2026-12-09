@@ -20,7 +20,7 @@ from dice_grip_orientation import make_reference, save_reference, load_reference
 from dice_pick_place import (
     PICK_FILE, PickCalibration, load_pick_calibration, teach_pick_calibration,
     repair_pick_calibration, pick_and_place, preview_pick, live_inspection, resolve_pick_target,
-    PickupPreflightError, load_taught_target, refresh_fixed_reference, refresh_area_reference,
+    PickupPreflightError, PickupRecovered, load_taught_target, refresh_fixed_reference, refresh_area_reference,
 )
 
 ROBOT_IP = "169.254.200.200"
@@ -379,6 +379,14 @@ def draw_pick_area(output, calibration, workspace, selected, image_size):
                     (10, output.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, .4, (0, 0, 255), 1)
 
 
+def die_at_pixel(detections, pixel):
+    if pixel is not None:
+        for index, die in enumerate(detections, start=1):
+            if cv2.pointPolygonTest(die["contour"], pixel, False) >= 0:
+                return die, index
+    return None, None
+
+
 def main():
     global reference_gray
 
@@ -400,6 +408,8 @@ def main():
                         help="P confirms an upper approach and return only, without descent or gripping.")
     parser.add_argument("--refresh-area-view", action="store_true",
                         help="Confirm a fixed physical setup and register the current camera view for general picking.")
+    parser.add_argument("--click-to-pick", action="store_true",
+                        help="Click a die to run one full cycle with the board fixed in the taught setup.")
     parser.add_argument("--board-area", action="store_true",
                         help="Extend the planar pickup mapping to M1-M4; verify edge positions with --preview-pick first.")
     parser.add_argument('--preview-clearance-mm', type=float,
@@ -412,6 +422,10 @@ def main():
     parser.add_argument('--use-alignment', action='store_true', help='Apply checked learned XY/yaw compensation in preview only.')
     parser.add_argument('--pick-speed',type=int,choices=range(1,51),default=10,
                         help='Full-cycle upper approach/transfer speed; descent, rise and return capped at 20 percent.')
+    parser.add_argument('--drop-raise-mm', type=float,
+                        help='Raise the full-cycle release pose above the taught drop by this many millimetres.')
+    parser.add_argument('--recover-tool-overload', action='store_true',
+                        help='On Ned Gripper 1 overload, reboot the tool once and return to overview if healthy.')
     parser.add_argument('--gripper-open-percent', type=int,
                         help='Limit Ned Gripper 1 opening before approach and at release (1 to 99 percent of configured travel).')
     parser.add_argument('--gripper-close-torque-percent', type=int,
@@ -426,6 +440,18 @@ def main():
                 parser.error(f'{flag} must be between 1 and 99.')
     if args.pick_speed != 10 and (not args.enable_motion or args.preview_pick):
         parser.error('--pick-speed is available only in full-cycle --enable-motion mode, without --preview-pick.')
+    if args.drop_raise_mm is not None:
+        if (not args.enable_motion or args.preview_pick
+                or args.calibrate or args.teach_pick or args.repair_pick):
+            parser.error('--drop-raise-mm requires full-cycle --enable-motion mode.')
+        if not np.isfinite(args.drop_raise_mm) or args.drop_raise_mm <= 0:
+            parser.error('--drop-raise-mm must be a finite positive distance.')
+    if args.recover_tool_overload and (not args.enable_motion or args.preview_pick
+                                      or args.calibrate or args.teach_pick or args.repair_pick):
+        parser.error('--recover-tool-overload requires full-cycle --enable-motion mode.')
+    if args.click_to_pick and (not args.enable_motion or not args.refresh_area_view or args.preview_pick
+                              or args.taught_target is not None or args.calibrate or args.teach_pick or args.repair_pick):
+        parser.error('--click-to-pick requires --enable-motion --refresh-area-view for general full-cycle picking.')
     if args.teach_alignment and args.use_alignment:
         parser.error('Choose teaching OR using alignment, not both.')
     if (args.teach_alignment or args.use_alignment) and (not args.preview_pick or not args.auto_yaw or args.preview_clearance_mm != 30):
@@ -460,14 +486,25 @@ def main():
     selected_window_open = False
     close_up_pose = None
     workspace_visible = None
+    accept_pick_click = False
+    click_pick_locked = False
+    click_prompt = "Fixed board, empty gripper, clear route. Click a die."
+    click_status = click_prompt
 
     def select_die(event, x, y, _flags, _param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            selection["pixel"] = (x, y)
-            selection["pending"] = True
+        nonlocal accept_pick_click
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if args.click_to_pick:
+            if not accept_pick_click:
+                return
+            accept_pick_click = False
+        selection["pixel"] = (x, y)
+        selection["pending"] = True
 
     try:
         robot = NiryoRobot(ROBOT_IP)
+        robot.update_tool()  #DO NOT REMOVE THIS 
         print("ROBOT CONNECTED")
         intrinsics = robot.get_camera_intrinsics()
         if args.repair_pick:
@@ -513,7 +550,8 @@ def main():
                     print("BOARD AREA: M1-M4. Outside the original taught hull this is planar extrapolation; "
                           "verify upper approaches at the edges before gripping.")
                 if args.refresh_area_view:
-                    if not refresh_area_reference(robot, pick_calibration, intrinsics, ROBOT_IP):
+                    refresh_options = {"confirm": None} if args.click_to_pick else {}
+                    if not refresh_area_reference(robot, pick_calibration, intrinsics, ROBOT_IP, **refresh_options):
                         return
                 print(f"AREA PICK: any detected die inside the selected orange boundary. "
                       f"Independent fifth-point error: {pick_calibration.error * 1000:.2f} mm.")
@@ -536,13 +574,18 @@ def main():
         print("Workspace is detected automatically from all four Niryo ring markers.")
         print("Board coordinates: M1=(0,0), M2=(1,0), M3=(1,1), M4=(0,1).")
         print("These are image-oriented board coordinates, NOT robot XYZ or millimetres.")
-        print("Click a die to print its pixel centre and board position.")
-        if args.enable_motion:
+        if args.click_to_pick:
+            print("Click mode requires the taught board and mounting, an empty gripper, and a clear route.")
+            if pick_calibration is None:
+                click_status = "Pickup calibration missing | Esc to close"
+        else:
+            print("Click a die to print its pixel centre and board position.")
+            print("V = refresh area view (no motion) | Q = quit | R = reset alignment | S = save")
+        if args.enable_motion and not args.click_to_pick:
             print("M = confirm close-up | B = confirm return | P = " +
                   ("preview upper approach (no grip)" if args.preview_pick else "pick selected die to taught drop"))
             if pick_calibration is None:
                 print("Pickup needs separate teaching: run with --teach-pick first.")
-        print("V = refresh area view (no motion) | Q = quit | R = reset alignment | S = save")
         cv2.namedWindow("Dice Detection")
         cv2.setMouseCallback("Dice Detection", select_die)
 
@@ -575,17 +618,10 @@ def main():
                 workspace_visible = visible
             if not visible:
                 selection["pixel"] = None
-            selected = None
-            selected_index = None
-            if selection["pixel"] is not None:
-                for index, die in enumerate(detections, start=1):
-                    if cv2.pointPolygonTest(
-                        die["contour"], selection["pixel"], False
-                    ) >= 0:
-                        selected = die
-                        selected_index = index
-                        break
-            if selection["pending"]:
+            selected, selected_index = None, None
+            if not args.click_to_pick:
+                selected, selected_index = die_at_pixel(detections, selection["pixel"])
+            if selection["pending"] and not args.click_to_pick:
                 if selected is None:
                     print("No detected die at the click; all four markers must be visible.")
                 else:
@@ -609,30 +645,49 @@ def main():
                 cv2.destroyWindow("Selected Die")
                 selected_window_open = False
 
+            if args.click_to_pick:
+                cv2.putText(output, click_status, (10, 64),
+                            cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 0, 0), 3)
+                cv2.putText(output, click_status, (10, 64),
+                            cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 255, 255), 1)
             cv2.imshow("Dice Detection", output)
 
-            current_windows = set()
+            if not args.click_to_pick:
+                current_windows = set()
+                for index, die in enumerate(detections, start=1):
+                    window_name = f"Die {index} - Binary"
+                    if reference_gray is None:
+                        reference_gray = die["warped_gray"].copy()
 
-            for index, die in enumerate(detections, start=1):
-                window_name = f"Die {index} - Binary"
+                    aligned_binary, score = align_ecc(reference_gray, die["warped_gray"])
+                    cv2.imshow(window_name, aligned_binary)
+                    current_windows.add(window_name)
 
-                if reference_gray is None:
-                    reference_gray = die["warped_gray"].copy()
+                for window_name in open_die_windows - current_windows:
+                    cv2.destroyWindow(window_name)
 
-                aligned_binary, score = align_ecc(
-                    reference_gray,
-                    die["warped_gray"]
-                )
-
-                cv2.imshow(window_name, aligned_binary)
-                current_windows.add(window_name)
-
-            for window_name in open_die_windows - current_windows:
-                cv2.destroyWindow(window_name)
-
-            open_die_windows = current_windows
+                open_die_windows = current_windows
 
             key = cv2.waitKey(1) & 0xFF
+
+            if args.click_to_pick:
+                if key in (ord("q"), 27) or cv2.getWindowProperty("Dice Detection", cv2.WND_PROP_VISIBLE) < 1:
+                    break
+                if not selection["pending"]:
+                    # Process queued clicks while disabled before enabling the next frame.
+                    accept_pick_click = visible and pick_calibration is not None and not click_pick_locked
+                    continue
+                # Coordinates refer to the displayed frame. Consume the click once.
+                selected, _ = die_at_pixel(detections, selection["pixel"])
+                selection.update(pixel=None, pending=False)
+                if selected is None:
+                    click_status = "Click inside a detected die"
+                    continue
+                if selected.get("glare_estimate"):
+                    click_status = "Glare: choose a different die"
+                    continue
+                click_status = click_prompt
+                key = ord("p")
 
             if key == ord("s"):
                 SAVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -697,7 +752,7 @@ def main():
                 try:
                     require_live_camera(ROBOT_IP)
                     pick_calibration.check_board(workspace)
-                    # Validate a fresh frame AFTER terminal confirmation, before any actuator command.
+                    # Validate a fresh frame after the operator's selection and before any actuation.
                     def revalidate():
                         require_live_camera(ROBOT_IP)
                         fresh = read_frame(robot, intrinsics)
@@ -726,6 +781,8 @@ def main():
                                  angle_tolerance=OVERVIEW_ANGLE_TOLERANCE)
                 except ValueError as error:
                     print(f"Pickup blocked: {error}")
+                    if args.click_to_pick:
+                        click_status = "Pick blocked. Check the board and robot."
                     continue
                 try:
                     execute = preview_pick if args.preview_pick else pick_and_place
@@ -742,6 +799,12 @@ def main():
                             options['inspection_callback'] = lambda pose: live_inspection(robot, pose, intrinsics, ROBOT_IP, on_record=on_record)
                     else:
                         options['speed_percent'] = args.pick_speed
+                        if args.click_to_pick:
+                            options['confirmed'] = True
+                        if args.recover_tool_overload:
+                            options['recover_tool_overload'] = True
+                        if args.drop_raise_mm is not None:
+                            options['drop_raise_mm'] = args.drop_raise_mm
                         if args.gripper_open_percent is not None:
                             options.update(gripper_open_percent=args.gripper_open_percent, robot_ip=ROBOT_IP)
                         if args.gripper_close_torque_percent is not None:
@@ -751,8 +814,21 @@ def main():
                 except PickupPreflightError as error:
                     selection["pixel"] = None
                     print(f"Pickup cancelled before motion: {error}")
+                    if args.click_to_pick:
+                        click_status = "Pick blocked. Check the board and robot."
                     print("Camera remains active. Wait for a stable view, then select the die again.")
                     continue
+                except PickupRecovered as recovery:
+                    selection["pixel"] = None
+                    print(recovery)
+                    if args.click_to_pick:
+                        click_pick_locked = True
+                        click_status = "Recovered. Check the jaws and restart."
+                    continue
+                except Exception as error:
+                    operation = "Preview" if args.preview_pick else "Pick/place"
+                    print(f"{operation} stopped: {type(error).__name__}: {error}")
+                    return
                 if completed:
                     selection["pixel"] = None
                     print("Preview complete: no gripping was performed." if args.preview_pick else
@@ -788,7 +864,7 @@ def main():
                     print("Close-up view. B = confirmed return; Q leaves the robot here.")
 
     except Exception as e:
-        print("DETECTION FAILED")
+        print("PROGRAM STOPPED")
         print(f"{type(e).__name__}: {e}")
 
     finally:

@@ -375,6 +375,22 @@ class CalibrationTests(unittest.TestCase):
                     atol=1,
                 )
 
+    def test_workspace_recovers_one_faint_marker(self):
+        corners = [(200, 55), (425, 60), (428, 283), (198, 282)]
+        frame = np.full((480, 640, 3), 210, dtype=np.uint8)
+        frame[:, :80] = 18
+        frame[320:, :] = 25
+        for index, point in enumerate(corners):
+            dark = 197 if index == 1 else 30
+            for radius, color in [(18, dark), (14, 210), (10, dark), (6, 210), (3, dark)]:
+                cv2.circle(frame, point, radius, (color, color, color), -1)
+
+        frame = cv2.GaussianBlur(frame, (11, 11), 2)
+        workspace = detector.detect_workspace(frame)
+
+        self.assertIsNotNone(workspace)
+        np.testing.assert_allclose(workspace.corners, corners, atol=1)
+
     def test_pips_and_square_patterns_are_not_ring_markers(self):
         frame = workspace_frame([])
         for x, y in [(150, 100), (350, 100), (150, 300), (350, 300)]:

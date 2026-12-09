@@ -36,9 +36,13 @@ class PickPlaceTests(unittest.TestCase):
     def move(self, pose):
         self.pose = np.asarray(pose)
 
-    def run_pick(self, answer='PICK'):
-        with patch('builtins.input', return_value=answer), contextlib.redirect_stdout(io.StringIO()):
-            return pick_and_place(self.robot, self.mapping, (300, 250), (640, 480), self.check)
+    def run_pick(self, answer='PICK', *, gripper_watch_seconds=0, **options):
+        with (patch('builtins.input', return_value=answer),
+              patch.object(pickup, 'GRIPPER_STATUS_WATCH_SECONDS', gripper_watch_seconds),
+              contextlib.redirect_stdout(io.StringIO())):
+            return pick_and_place(
+                self.robot, self.mapping, (300, 250), (640, 480), self.check, **options,
+            )
 
     def assert_no_actuation(self):
         self.robot.move_linear_pose.assert_not_called()
@@ -333,6 +337,94 @@ class PickPlaceTests(unittest.TestCase):
         self.robot.move_linear_pose.assert_not_called()
         self.robot.close_gripper.assert_not_called()
 
+    def test_delayed_tool_error_after_release_prevents_lift(self):
+        elapsed = 0.0
+
+        def advance_clock(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if self.robot.open_gripper.call_count == 2:
+                self.robot.get_hardware_status.return_value.hardware_errors[-1] = 1
+
+        with (patch.object(pickup, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(pickup, 'sleep', side_effect=advance_clock)):
+            with self.assertRaisesRegex(ValueError, 'open to release cube: .*Tool: code 1'):
+                self.run_pick(gripper_watch_seconds=pickup.GRIPPER_STATUS_WATCH_SECONDS)
+
+        self.assertEqual(self.robot.move_linear_pose.call_count, 5)
+        self.assertEqual(self.robot.open_gripper.call_count, 2)
+        self.robot.close_gripper.assert_called_once()
+
+    def recovery_status(self):
+        status = self.robot.get_hardware_status.return_value
+        status.hardware_version = 'ned'
+        status.motor_types = ['stepper', 'xl320']
+        return status
+
+    def test_tool_overload_reboots_once_and_returns_via_vertical_lift(self):
+        status = self.recovery_status()
+        self.robot.close_gripper.side_effect = lambda **_: status.hardware_errors.__setitem__(1, 1)
+        self.robot.tool_reboot.side_effect = lambda: status.hardware_errors.__setitem__(1, 0)
+
+        with self.assertRaises(pickup.PickupRecovered):
+            self.run_pick(recover_tool_overload=True)
+
+        poses = [np.array(call.args[0]) for call in self.robot.move_linear_pose.call_args_list]
+        self.assertEqual(len(poses), 4)
+        np.testing.assert_allclose(poses[2][:2], poses[1][:2])
+        np.testing.assert_allclose(poses[2][3:], poses[1][3:])
+        self.assertEqual(poses[2][2], self.mapping.overview[2])
+        np.testing.assert_allclose(poses[3], self.mapping.overview)
+        actions = [call[0] for call in self.robot.mock_calls
+                   if call[0] in ('close_gripper', 'tool_reboot', 'move_linear_pose')]
+        self.assertEqual(actions, ['move_linear_pose', 'move_linear_pose', 'close_gripper',
+                                   'tool_reboot', 'move_linear_pose', 'move_linear_pose'])
+        self.robot.set_arm_max_velocity.assert_called_with(10)
+        self.robot.open_gripper.assert_called_once()
+
+    def test_ttl_read_error_waits_for_confirmed_overload(self):
+        status = self.recovery_status()
+        elapsed = 0.0
+        self.robot.close_gripper.side_effect = pickup.GripperRegisterReadError('TTL reading failed')
+
+        def advance_clock(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if self.robot.close_gripper.called and not self.robot.tool_reboot.called:
+                status.hardware_errors[1] = 1
+
+        self.robot.tool_reboot.side_effect = lambda: status.hardware_errors.__setitem__(1, 0)
+        with (patch.object(pickup, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(pickup, 'sleep', side_effect=advance_clock)):
+            with self.assertRaises(pickup.PickupRecovered):
+                self.run_pick(recover_tool_overload=True, gripper_watch_seconds=2)
+        self.robot.tool_reboot.assert_called_once()
+        self.robot.close_gripper.assert_called_once()
+
+    def test_tool_and_arm_fault_do_not_reboot_or_return(self):
+        status = self.recovery_status()
+        self.robot.close_gripper.side_effect = lambda **_: status.hardware_errors.__setitem__(slice(None), [1, 1])
+        with self.assertRaisesRegex(ValueError, 'joint_1: code 1'):
+            self.run_pick(recover_tool_overload=True)
+        self.robot.tool_reboot.assert_not_called()
+        self.assertEqual(self.robot.move_linear_pose.call_count, 2)
+
+    def test_overload_persists_after_reboot_so_arm_does_not_move(self):
+        status = self.recovery_status()
+        self.robot.close_gripper.side_effect = lambda **_: status.hardware_errors.__setitem__(1, 1)
+        elapsed = 0.0
+
+        def advance_clock(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (patch.object(pickup, 'monotonic', side_effect=lambda: elapsed),
+              patch.object(pickup, 'sleep', side_effect=advance_clock)):
+            with self.assertRaisesRegex(ValueError, 'Recovery stopped: Gripper did not report'):
+                self.run_pick(recover_tool_overload=True)
+        self.robot.tool_reboot.assert_called_once()
+        self.assertEqual(self.robot.move_linear_pose.call_count, 2)
+
     def test_delayed_hardware_fault_after_approach_prevents_descent(self):
         def fault_during_approach(pose):
             self.move(pose)
@@ -347,13 +439,29 @@ class PickPlaceTests(unittest.TestCase):
     def test_upper_moves_have_separate_tolerance_from_pickup_and_drop(self):
         with patch.object(pickup, 'wait_for_pose') as wait:
             self.assertTrue(self.run_pick())
-        self.assertEqual(wait.call_count, 7)
-        # Every movement polls hardware; separate pose tolerances are preserved.
-        for index, call in enumerate(wait.call_args_list):
-            options = dict(call.kwargs)
-            self.assertTrue(callable(options.pop('health_check')))
-            expected = {'angle_tolerance': pickup.OVERVIEW_ANGLE_TOLERANCE} if index in (0,2,3,5,6) else {}
-            self.assertEqual(options, expected)
+        expected = [
+            pickup.OVERVIEW_ANGLE_TOLERANCE,
+            pickup.ANGLE_TOLERANCE,
+            pickup.PICK_LIFT_ANGLE_TOLERANCE,
+            pickup.OVERVIEW_ANGLE_TOLERANCE,
+            pickup.ANGLE_TOLERANCE,
+            pickup.OVERVIEW_ANGLE_TOLERANCE,
+            pickup.OVERVIEW_ANGLE_TOLERANCE,
+        ]
+        self.assertEqual([call.kwargs['angle_tolerance'] for call in wait.call_args_list], expected)
+        for call in wait.call_args_list:
+            self.assertTrue(callable(call.kwargs['health_check']))
+
+    def test_lift_feedback_just_above_two_degrees_allows_transfer(self):
+        def move_with_lift_offset(pose):
+            self.move(pose)
+            if self.robot.move_linear_pose.call_count == 3:
+                self.pose[4] += np.deg2rad(2.0034)
+
+        self.robot.move_linear_pose.side_effect = move_with_lift_offset
+        self.assertTrue(self.run_pick())
+        self.assertEqual(self.robot.move_linear_pose.call_count, 7)
+        self.assertEqual(self.robot.open_gripper.call_count, 2)
 
     def test_misplaced_fixed_target_reports_distance_without_changing_teaching(self):
         data = sample_data()
@@ -415,6 +523,35 @@ class PickPlaceTests(unittest.TestCase):
         np.testing.assert_allclose(poses[1], self.mapping.target((300, 250), (640, 480)))
         np.testing.assert_allclose(poses[4], self.mapping.drop)
         np.testing.assert_allclose(self.pose, self.mapping.overview)
+
+    def test_raise_drop_opens_at_adjusted_z_without_changing_teaching(self):
+        taught_drop = self.mapping.drop.copy()
+        open_poses = []
+        release_angle_error = np.deg2rad(1.2274)
+
+        def move_with_release_offset(pose):
+            self.move(pose)
+            if self.robot.move_linear_pose.call_count == 5:
+                self.pose[4] += release_angle_error
+
+        self.robot.move_linear_pose.side_effect = move_with_release_offset
+        self.robot.open_gripper.side_effect = lambda **_: open_poses.append(self.pose.copy())
+        self.assertTrue(self.run_pick(drop_raise_mm=35))
+
+        actual_drop = taught_drop.copy()
+        actual_drop[2] += 0.035
+        actual_drop[4] += release_angle_error
+        np.testing.assert_allclose(open_poses, [self.mapping.overview, actual_drop])
+        np.testing.assert_allclose(self.mapping.drop, taught_drop)
+        np.testing.assert_allclose(self.pose, self.mapping.overview)
+
+    def test_invalid_raise_drop_blocks_actuation(self):
+        to_overview = (self.mapping.overview[2] - self.mapping.drop[2]) * 1000
+        for offset in (-1, float('nan'), to_overview):
+            with self.subTest(offset=offset):
+                with self.assertRaises(pickup.PickupPreflightError):
+                    self.run_pick(drop_raise_mm=offset)
+        self.assert_no_actuation()
 
     def test_cancel(self):
         self.assertFalse(self.run_pick('cancel'))

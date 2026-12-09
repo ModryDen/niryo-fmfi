@@ -125,16 +125,15 @@ def same_orientation(first, second):
 
 def require_pose(actual, expected, angle_tolerance=ANGLE_TOLERANCE):
     actual, expected = pose_array(actual), pose_array(expected)
-    if (
-        np.linalg.norm(actual[:3] - expected[:3]) > POSITION_TOLERANCE
-        or orientation_distance(actual, expected) > angle_tolerance
-    ):
+    position_error = np.linalg.norm(actual[:3] - expected[:3])
+    angle_error = orientation_distance(actual, expected)
+    if position_error > POSITION_TOLERANCE or angle_error > angle_tolerance:
         raise ValueError(
             "Robot is not at the required taught pose. "
-            f"Position difference: {np.linalg.norm(actual[:3] - expected[:3]) * 1000:.2f} mm "
+            f"Position difference: {position_error * 1000:.2f} mm "
             f"(limit {POSITION_TOLERANCE * 1000:.1f}); "
-            f"orientation difference: {np.degrees(orientation_distance(actual, expected)):.2f} deg "
-            f"(limit {np.degrees(angle_tolerance):.2f}). "
+            f"orientation difference: {np.degrees(angle_error):.3f} deg "
+            f"(limit {np.degrees(angle_tolerance):.3f}). "
             f"Actual XYZ/RPY: {np.round(actual, 6).tolist()}; "
             f"required: {np.round(expected, 6).tolist()}."
         )

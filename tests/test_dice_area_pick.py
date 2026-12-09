@@ -349,5 +349,71 @@ class AreaDetectorIntegrationTests(unittest.TestCase):
         robot.close_connection.assert_called_once()
 
 
+    def test_click_mode_runs_one_cycle_and_ignores_background_and_queued_clicks(self):
+        frame = workspace_frame()
+        cv2.rectangle(frame, (220, 170), (260, 210), (10, 10, 10), -1)
+        mapping = detector.PickCalibration(area_data())
+        robot = Mock()
+        robot.get_pose.return_value.to_list.return_value = mapping.overview.tolist()
+        robot.get_current_tool_id.return_value.name = 'GRIPPER_1'
+        robot.get_learning_mode.return_value = False
+        robot.get_hardware_status.return_value = SimpleNamespace(
+            connection_up=True, calibration_needed=False, calibration_in_progress=False,
+            motor_names=['Tool'], hardware_errors=[0], error_message='',
+        )
+        robot.move_linear_pose.side_effect = lambda pose: setattr(
+            robot.get_pose.return_value.to_list, 'return_value', pose,
+        )
+
+        # A click outside the die, a double click on it, then a queued click.
+        events = iter([[], [(20, 20)], [], [(240, 190), (240, 190)], [(240, 190)]])
+        callback = None
+
+        def set_callback(_window, handler):
+            nonlocal callback
+            callback = handler
+
+        def wait_key(_delay):
+            clicks = next(events, None)
+            if clicks is None:
+                return 27
+            for x, y in clicks:
+                callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
+            return -1
+
+        output = io.StringIO()
+        with (
+            patch.object(sys, 'argv', ['detector', '--enable-motion', '--refresh-area-view', '--click-to-pick']),
+            patch.object(detector, 'NiryoRobot', return_value=robot),
+            patch.object(detector, 'PICK_FILE') as file,
+            patch.object(detector, 'load_pick_calibration', return_value=mapping),
+            patch.object(detector, 'load_calibration', return_value=Mock()),
+            patch.object(detector, 'read_frame', return_value=frame),
+            patch.object(detector, 'require_live_camera'),
+            patch.dict(detector.refresh_area_reference.__globals__, {
+                'read_frame': Mock(return_value=frame),
+                'require_live_camera': Mock(),
+                'GRIPPER_STATUS_WATCH_SECONDS': 0,
+            }),
+            patch.object(detector.cv2, 'namedWindow'),
+            patch.object(detector.cv2, 'setMouseCallback', side_effect=set_callback),
+            patch.object(detector.cv2, 'imshow') as show,
+            patch.object(detector.cv2, 'getWindowProperty', return_value=1),
+            patch.object(detector.cv2, 'destroyAllWindows'),
+            patch.object(detector.cv2, 'waitKey', side_effect=wait_key),
+            patch('builtins.input') as terminal_input,
+            contextlib.redirect_stdout(output),
+        ):
+            file.exists.return_value = True
+            detector.main()
+
+        terminal_input.assert_not_called()
+        self.assertEqual({call.args[0] for call in show.call_args_list}, {'Dice Detection'}, output.getvalue())
+        self.assertEqual(robot.move_linear_pose.call_count, 7)
+        self.assertEqual(robot.open_gripper.call_count, 2)
+        robot.close_gripper.assert_called_once()
+        robot.close_connection.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()

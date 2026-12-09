@@ -68,6 +68,19 @@ class EmptyCloseOpenTests(unittest.TestCase):
         r.open_gripper.assert_called_once_with(speed=300,max_torque_percentage=30,hold_torque_percentage=10)
         self.no_arm_or_reset(r)
 
+    def test_partial_open_diagnostic_uses_requested_speed_for_both_commands(self):
+        robot = self.robot()
+        open_partially = Mock()
+        with patch.object(diag.dice_gripper, 'prepare_partial_open', return_value=open_partially) as prepare:
+            self.assertTrue(diag.test_empty_close_open(
+                robot, lambda _: 'TEST EMPTY OPEN 80', watch_seconds=0, partial_open_percent=80, speed=150,
+            ))
+        prepare.assert_called_once_with(robot, 80, speed=150, ip_address=diag.ROBOT_IP)
+        options = dict(speed=150, max_torque_percentage=30, hold_torque_percentage=10)
+        robot.close_gripper.assert_called_once_with(**options)
+        open_partially.assert_called_once_with(**options)
+        self.no_arm_or_reset(robot)
+
     def test_error_after_close_prevents_open(self):
         r=self.robot();r.get_hardware_status.side_effect=[self.status(),self.status(),self.status(1)]
         with self.assertRaises(ValueError):

@@ -293,7 +293,9 @@ class AutoYawPickCycleTests(unittest.TestCase):
         self.mapping.yaw_reference=yaw.make_reference(self.mapping,box(0),self.workspace,self.mapping.pickup_reference)
 
     def cycle(self,speed=10,clearance_mm=None,**options):
-        with patch('builtins.input',return_value='PICK'),contextlib.redirect_stdout(io.StringIO()):
+        with (patch('builtins.input', return_value='PICK'),
+              patch.object(pickup, 'GRIPPER_STATUS_WATCH_SECONDS', 0),
+              contextlib.redirect_stdout(io.StringIO())):
             return pickup.pick_and_place(self.robot,self.mapping,(242,190),(640,480),self.revalidate,
                                          workspace=self.workspace,box=box(30),speed_percent=speed,
                                          clearance_mm=clearance_mm,**options)
@@ -302,12 +304,12 @@ class AutoYawPickCycleTests(unittest.TestCase):
         opening_poses = []
 
         def open_partially(**options):
-            self.assertEqual(options['speed'], 300)
+            self.assertEqual(options['speed'], 150)
             opening_poses.append(self.robot.get_pose().to_list())
 
         with patch.object(pickup, 'prepare_partial_open', return_value=open_partially) as prepare:
             self.assertTrue(self.cycle(gripper_open_percent=75, robot_ip='robot'))
-        prepare.assert_called_once_with(self.robot, 75, speed=300, ip_address='robot')
+        prepare.assert_called_once_with(self.robot, 75, speed=150, ip_address='robot')
         np.testing.assert_allclose(opening_poses, [self.mapping.overview, self.mapping.drop])
         self.robot.open_gripper.assert_not_called()
         self.robot.close_gripper.assert_called_once()
@@ -320,7 +322,7 @@ class AutoYawPickCycleTests(unittest.TestCase):
              patch.object(pickup, 'prepare_partial_open', return_value=partial_open):
             with self.assertRaisesRegex(ValueError, 'bad hold feedback'):
                 self.cycle(gripper_open_percent=75, gripper_close_torque_percent=50, robot_ip='robot')
-        prepare_close.assert_called_once_with(self.robot, 50, speed=300, ip_address='robot')
+        prepare_close.assert_called_once_with(self.robot, 50, speed=150, ip_address='robot')
         close.assert_called_once()
         partial_open.assert_called_once()
         self.assertEqual(self.robot.move_linear_pose.call_count, 2)
@@ -402,12 +404,12 @@ class AutoYawPickCycleTests(unittest.TestCase):
         self.robot.open_gripper.assert_not_called();self.robot.close_gripper.assert_not_called()
         self.robot.move_linear_pose.assert_not_called();self.robot.set_arm_max_velocity.assert_not_called()
 
-    def test_fast_arm_cycle_uses_default_gripper_speed_three_hundred(self):
+    def test_fast_arm_cycle_uses_reduced_gripper_speed(self):
         self.enable_yaw();self.cycle(50)
         self.assertEqual(self.robot.open_gripper.call_count,2)
         self.assertEqual(self.robot.close_gripper.call_count,1)
         for call in self.robot.open_gripper.call_args_list+self.robot.close_gripper.call_args_list:
-            self.assertEqual(call.kwargs['speed'], 300)
+            self.assertEqual(call.kwargs['speed'], 150)
 
 
     def test_motor_fault_during_lift_stops_before_transfer_or_return(self):

@@ -1,18 +1,22 @@
 from pathlib import Path
 import json
+from time import monotonic, sleep
 
 import cv2
 import numpy as np
 
 from dice_camera_calibration import CameraCalibration, pose_array, read_frame, require_pose, same_orientation, orientation_distance, ANGLE_TOLERANCE, require_live_camera, move_linear_pose_compatible, wait_for_pose, OVERVIEW_ANGLE_TOLERANCE
-from dice_gripper import prepare_partial_open, prepare_reduced_close
+from dice_gripper import GRIPPER_ID, GripperRegisterReadError, prepare_partial_open, prepare_reduced_close
 from dice_workspace import detect_workspace, find_ring_markers
 
 PICK_FILE = Path(__file__).with_name('dice_pick_calibration.json')
 PICK_DRAFT_FILE = Path(__file__).with_name('dice_pick_draft.json')
-# Use the default speed configured for Gripper 1 on Ned1.
 # Torque percentages apply to Ned2 only, not verified Ned1 effort limits.
-GRIPPER_OPTIONS = dict(speed=300, max_torque_percentage=30, hold_torque_percentage=10)
+GRIPPER_OPTIONS = dict(speed=150, max_torque_percentage=30, hold_torque_percentage=10)
+# Allow for the Ned's motor-status polling and publication intervals.
+GRIPPER_STATUS_WATCH_SECONDS = 2.0
+PICK_LIFT_ANGLE_TOLERANCE = np.deg2rad(2.1)
+RAISED_DROP_ANGLE_TOLERANCE = np.deg2rad(1.3)
 
 
 def save_pick_draft(data):
@@ -263,10 +267,11 @@ def refresh_area_reference(robot, calibration, intrinsics, ip_address, confirm=i
     require_pose(robot.get_pose().to_list(), calibration.overview,
                  angle_tolerance=capture_angle_limit)
     print('AREA VIEW: update the camera view for this session; robot pickup/drop teaching is unchanged.')
-    print('Confirm that board, robot base, camera/tool mounting and die height match the validated teaching.')
-    print('Dice may be at new positions inside the area. If the board or mounting moved, cancel and re-teach.')
-    if confirm('Type BOARD FIXED to confirm, anything else cancels: ').strip() != 'BOARD FIXED':
-        return False
+    if confirm is not None:
+        print('Confirm that board, robot base, camera/tool mounting and die height match the validated teaching.')
+        print('Dice may be at new positions inside the area. If the board or mounting moved, cancel and re-teach.')
+        if confirm('Type BOARD FIXED to confirm, anything else cancels: ').strip() != 'BOARD FIXED':
+            return False
     require_live_camera(ip_address)
     actual = pose_array(robot.get_pose().to_list())
     require_pose(actual, calibration.overview, angle_tolerance=capture_angle_limit)
@@ -629,8 +634,94 @@ def require_gripper_healthy(robot):
                          + f'. Details: {status.error_message}')
 
 
+def _monitor_gripper_health(robot):
+    deadline = monotonic() + GRIPPER_STATUS_WATCH_SECONDS
+    while True:
+        require_gripper_healthy(robot)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return
+        sleep(min(0.25, remaining))
+
+
 class PickupPreflightError(ValueError):
     """Rejected before any actuator command; it is safe to keep detecting."""
+
+
+class PickupRecovered(ValueError):
+    """The pickup failed and the robot returned to its overview."""
+
+
+def _recovery_hardware_ready(status):
+    return status.connection_up and not status.calibration_needed and not status.calibration_in_progress
+
+
+def _recovery_tool_present(status):
+    motors = dict(zip(status.motor_names, status.motor_types))
+    return status.hardware_version == 'ned' and motors.get('Tool') == 'xl320'
+
+
+def _tool_overload_reported(robot, *, wait_for_status):
+    # TTL feedback can fail before the hardware status reports the motor fault.
+    deadline = monotonic() + (GRIPPER_STATUS_WATCH_SECONDS if wait_for_status else 0)
+    while True:
+        status = robot.get_hardware_status()
+        if not _recovery_hardware_ready(status) or not _recovery_tool_present(status):
+            return False
+        faults = [(name, code) for name, code in zip(status.motor_names, status.hardware_errors) if code]
+        if faults:
+            return faults == [('Tool', 1)]
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(0.25, remaining))
+
+
+def _recover_to_overview(robot, from_pose, angle_tolerance, overview):
+    wait_for_pose(robot, from_pose, timeout=1.0, angle_tolerance=angle_tolerance)
+    if (robot.get_learning_mode() or robot.get_current_tool_id().value != GRIPPER_ID
+            or not _tool_overload_reported(robot, wait_for_status=False)):
+        raise ValueError('Recovery requires the stationary Ned Gripper 1 and a tool-only overload.')
+
+    print('Recovery: rebooting the gripper motor once.', flush=True)
+    robot.tool_reboot()
+    deadline = monotonic() + 5.0
+    clear_since = None
+    while True:
+        status = robot.get_hardware_status()
+        arm_fault = any(name != 'Tool' and code for name, code in zip(status.motor_names, status.hardware_errors))
+        if not _recovery_hardware_ready(status) or arm_fault:
+            raise ValueError('Robot hardware is not ready after tool reboot.')
+        now = monotonic()
+        healthy = (_recovery_tool_present(status) and not any(status.hardware_errors)
+                   and robot.get_current_tool_id().value == GRIPPER_ID)
+        if healthy:
+            if clear_since is None:
+                clear_since = now
+            if now - clear_since >= GRIPPER_STATUS_WATCH_SECONDS:
+                break
+        else:
+            clear_since = None
+        if now >= deadline:
+            raise ValueError('Gripper did not report stable healthy status after reboot.')
+        sleep(min(0.25, deadline - now))
+
+    actual = pose_array(robot.get_pose().to_list())
+    require_pose(actual, from_pose, angle_tolerance=angle_tolerance)
+    if robot.get_learning_mode():
+        raise ValueError('Learning Mode changed during tool recovery.')
+    lift = actual.copy()
+    lift[2] = max(actual[2], overview[2])
+    robot.set_arm_max_velocity(10)
+    for label, target in [('vertical lift', lift), ('return to overview', overview)]:
+        if np.array_equal(actual, target):
+            continue
+        require_gripper_healthy(robot)
+        print(f'Recovery: {label}.', flush=True)
+        move_linear_pose_compatible(robot, target)
+        wait_for_pose(robot, target, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE,
+                      health_check=lambda: require_gripper_healthy(robot))
+        actual = pose_array(robot.get_pose().to_list())
 
 
 def pickup_approach_waypoints(target, overview, clearance_mm):
@@ -652,17 +743,25 @@ def pickup_approach_waypoints(target, overview, clearance_mm):
 
 def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=None, box=None,
                    speed_percent=10, clearance_mm=None, gripper_open_percent=None, robot_ip=None,
-                   gripper_close_torque_percent=None):
-    """One confirmed cycle. Any failed command stops the remaining sequence."""
+                   gripper_close_torque_percent=None, drop_raise_mm=0, recover_tool_overload=False,
+                   *, confirmed=False):
+    """One confirmed cycle, optionally returning to overview after a tool-only overload."""
     if isinstance(speed_percent,bool) or not isinstance(speed_percent,(int,np.integer)) or not 1 <= speed_percent <= 50:
         raise ValueError("Pick upper speed must be an integer from 1 to 50 percent.")
+    if not np.isfinite(drop_raise_mm) or drop_raise_mm < 0:
+        raise PickupPreflightError('Drop raise must be a finite, non-negative distance in millimetres.')
     lower_speed = min(speed_percent,20)
     require_pose(robot.get_pose().to_list(), calibration.overview, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE)
     if gripper_name(robot) != calibration.tool:
         raise ValueError('Gripper changed. Re-teach pickup.')
     pickup = resolve_pick_target(calibration, pixel, image_size, workspace, box=box)
     above_pick, inspection = pickup_approach_waypoints(pickup, calibration.overview, clearance_mm)
-    above_drop = calibration.drop.copy()
+    drop = calibration.drop.copy()
+    drop[2] += drop_raise_mm / 1000
+    if drop[2] >= calibration.overview[2] - 0.002:
+        raise PickupPreflightError('Raised drop pose must be more than 2 mm below the overview.')
+    drop_angle_tolerance = RAISED_DROP_ANGLE_TOLERANCE if drop_raise_mm else ANGLE_TOLERANCE
+    above_drop = drop.copy()
     above_drop[2] = calibration.overview[2]
     approach = [('upper approach', above_pick)]
     rise = [('lift after pickup', above_pick)]
@@ -670,17 +769,22 @@ def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=
         approach.append(('lower inspection', inspection))
         rise.insert(0, ('rise to inspection height', inspection))
     route = [pose for _, pose in approach] + [pickup] + [pose for _, pose in rise]
-    route.extend([above_drop, calibration.drop, above_drop, calibration.overview])
+    route.extend([above_drop, drop, above_drop, calibration.overview])
     print('Pick/place tool poses [metres, radians]:')
     for pose in route:
         print(np.round(pose, 5).tolist())
+    if drop_raise_mm:
+        print(f'Release Z: {drop[2]:.5f} m ({drop_raise_mm:g} mm above taught drop).')
     print(f'Upper approach/transfer: {speed_percent}%. Descent, rise and return: {lower_speed}%.')
     if gripper_open_percent is not None:
         print(f'Gripper opening: {gripper_open_percent}% of configured travel before approach and at release.')
     if gripper_close_torque_percent is not None:
         print(f'Closing and holding torques: {gripper_close_torque_percent}% of configured limits.')
     print('Check whole arm route, gripper opening, neighbours and drop space.')
-    if input('Type PICK to execute one cycle, anything else cancels: ').strip() != 'PICK':
+    if recover_tool_overload:
+        print('On tool overload: one gripper reboot can drop the die. '
+              'Keep the area beneath the route clear for a vertical lift and return at 10%.')
+    if not confirmed and input('Type PICK to execute one cycle, anything else cancels: ').strip() != 'PICK':
         return False
     open_gripper = robot.open_gripper
     close_gripper = robot.close_gripper
@@ -706,41 +810,61 @@ def pick_and_place(robot, calibration, pixel, image_size, revalidate, workspace=
         raise PickupPreflightError(str(error)) from error
     robot.set_arm_max_velocity(speed_percent)
     current_speed = speed_percent
+    recovery_pose = (calibration.overview, OVERVIEW_ANGLE_TOLERANCE)
     print(f"Gripper speed {GRIPPER_OPTIONS['speed']}. SDK torque percentages 30/10 apply to Ned2 only.")
 
-    def move(pose, upper=False, label='move'):
-        nonlocal current_speed
+    def move(pose, label, angle_tolerance=ANGLE_TOLERANCE):
+        nonlocal current_speed, recovery_pose
+        recovery_pose = None
         stage_speed = speed_percent if label in ('upper approach','transfer above drop') else lower_speed
         if stage_speed != current_speed:
             robot.set_arm_max_velocity(stage_speed)
             current_speed = stage_speed
         print(f'Pick/place stage: {label}', flush=True)
         move_linear_pose_compatible(robot, pose)
-        if upper:
-            wait_for_pose(robot, pose, angle_tolerance=OVERVIEW_ANGLE_TOLERANCE,
-                          health_check=lambda: require_gripper_healthy(robot))
-        else:
-            wait_for_pose(robot, pose, health_check=lambda: require_gripper_healthy(robot))
+        recovery_pose = (pose, angle_tolerance)
+        wait_for_pose(robot, pose, angle_tolerance=angle_tolerance,
+                      health_check=lambda: require_gripper_healthy(robot))
         require_gripper_healthy(robot)
 
     def operate_gripper(command, label):
         print(f'Pick/place stage: {label}', flush=True)
-        command(**GRIPPER_OPTIONS)
-        print(f'Gripper command acknowledged: {label}', flush=True)
-        require_gripper_healthy(robot)
+        try:
+            command(**GRIPPER_OPTIONS)
+            print(f'Gripper command acknowledged: {label}', flush=True)
+            _monitor_gripper_health(robot)
+        except ValueError as error:
+            raise ValueError(f'{label}: {error}') from error
 
-    operate_gripper(open_gripper, 'open before approach')
-    for label, pose in approach:
-        move(pose, upper=True, label=label)
-    move(pickup, label='descend to pickup')
-    operate_gripper(close_gripper, 'close on cube')
-    for label, pose in rise:
-        move(pose, upper=True, label=label)
-    move(above_drop, upper=True, label='transfer above drop')
-    move(calibration.drop, label='descend to drop')
-    operate_gripper(open_gripper, 'open to release cube')
-    move(above_drop, upper=True, label='lift after release')
-    move(calibration.overview, upper=True, label='return to camera overview')
+    try:
+        operate_gripper(open_gripper, 'open before approach')
+        for label, pose in approach:
+            move(pose, label, OVERVIEW_ANGLE_TOLERANCE)
+        move(pickup, 'descend to pickup')
+        operate_gripper(close_gripper, 'close on cube')
+        for label, pose in rise:
+            angle_tolerance = PICK_LIFT_ANGLE_TOLERANCE if label == 'lift after pickup' else OVERVIEW_ANGLE_TOLERANCE
+            move(pose, label, angle_tolerance)
+        move(above_drop, 'transfer above drop', OVERVIEW_ANGLE_TOLERANCE)
+        move(drop, 'descend to drop', drop_angle_tolerance)
+        operate_gripper(open_gripper, 'open to release cube')
+        move(above_drop, 'lift after release', OVERVIEW_ANGLE_TOLERANCE)
+        move(calibration.overview, 'return to camera overview', OVERVIEW_ANGLE_TOLERANCE)
+    except ValueError as error:
+        if not recover_tool_overload or recovery_pose is None:
+            raise
+        try:
+            overload = _tool_overload_reported(
+                robot, wait_for_status=isinstance(error.__cause__, GripperRegisterReadError),
+            )
+            if overload:
+                print(f'Pick/place interrupted: {error}', flush=True)
+                _recover_to_overview(robot, *recovery_pose, calibration.overview)
+        except Exception as recovery_error:
+            raise ValueError(f'{error} Recovery stopped: {recovery_error}') from recovery_error
+        if overload:
+            raise PickupRecovered('Gripper rebooted and robot returned to overview. Check the die.') from error
+        raise
     if current_speed != 10:
         robot.set_arm_max_velocity(10)
     return True

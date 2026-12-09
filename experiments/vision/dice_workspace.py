@@ -28,6 +28,27 @@ class Workspace:
 
 
 def find_ring_markers(gray):
+    markers = _scan_ring_markers(gray)
+    if len(markers) != 3:
+        return markers
+
+    # Local contrast can recover a faint ring without shifting the other centres.
+    enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    enhanced_markers = _scan_ring_markers(enhanced)
+    if len(enhanced_markers) == 4:
+        additional = [
+            marker for marker in enhanced_markers
+            if all(
+                np.linalg.norm(marker[0] - center) > max(3, radius * 0.25)
+                for center, radius in markers
+            )
+        ]
+        if len(additional) == 1:
+            return markers + additional
+    return markers
+
+
+def _scan_ring_markers(gray):
     adaptive = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, 25
     )

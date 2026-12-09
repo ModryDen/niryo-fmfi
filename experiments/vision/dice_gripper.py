@@ -8,11 +8,15 @@ import websocket
 GRIPPER_ID = 11
 
 
+class GripperRegisterReadError(ValueError):
+    """The TTL driver could not read feedback from the gripper."""
+
+
 def require_healthy(status):
     errors=[(n,c) for n,c in zip(status.motor_names,status.hardware_errors) if c]
     if errors or not status.connection_up or status.calibration_needed or status.calibration_in_progress:
         print('Hardware details:',vars(status))
-        raise ValueError(f'Hardware not ready: {errors}. No retry or reset.')
+        raise ValueError(f'Hardware not ready: {errors}.')
 
 
 def ros_service(ip_address, service, arguments):
@@ -62,6 +66,8 @@ def wait_for_gripper_register(robot, ip_address, address, target, tolerance, lab
             id=GRIPPER_ID, reg_address=address, byte_number=2,
         ))
         actual = reading.get('value')
+        if reading.get('status') == -119:
+            raise GripperRegisterReadError(f'Cannot verify actual Gripper 1 {label}: {reading}')
         if reading.get('status') != 1 or type(actual) is not int or not 0 <= actual <= 1023:
             raise ValueError(f'Cannot verify actual Gripper 1 {label}: {reading}')
         if abs(actual - target) <= tolerance:
@@ -100,12 +106,14 @@ def prepare_partial_open(robot, percent, *, speed, ip_address):
         require_healthy(robot.get_hardware_status())
         if robot.get_current_tool_id().value != GRIPPER_ID:
             raise ValueError('The selected tool changed before opening.')
+        print(f'Sending partial opening: target {position}, speed {speed}.', flush=True)
         reply = ros_service(ip_address, '/niryo_robot/tools/open_gripper', dict(
             id=GRIPPER_ID, position=position, speed=speed, hold_torque=hold, max_torque=maximum,
         ))
         # Niryo ToolsInterfaceCore reports GRIPPER_STATE_OPEN (0x10) after sending the opening commands.
         if reply.get('state') != 0x10:
             raise ValueError(f'Unexpected gripper response: {reply}. No retry.')
+        print('Partial opening acknowledged. Checking actual position.', flush=True)
         # XL-320 Present Position is a two-byte read-only register at address 37.
         actual = wait_for_gripper_register(robot, ip_address, 37, position, 8, 'position')
         print(f'Partial opening target: {position} counts. Actual position: {actual} counts.', flush=True)
